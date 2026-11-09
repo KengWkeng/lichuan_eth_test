@@ -1,0 +1,902 @@
+<!DOCTYPE html>
+        <html>
+        <head>
+            <meta charset="UTF-8">
+            <title>LC402 &sol; IgH &#x8f6f;&#x4ef6;&#x67b6;&#x6784;</title>
+            <style>
+/* From extension vscode.github */
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
+.vscode-dark img[src$=\#gh-light-mode-only],
+.vscode-light img[src$=\#gh-dark-mode-only],
+.vscode-high-contrast:not(.vscode-high-contrast-light) img[src$=\#gh-light-mode-only],
+.vscode-high-contrast-light img[src$=\#gh-dark-mode-only] {
+	display: none;
+}
+
+</style>
+            
+        <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/Microsoft/vscode/extensions/markdown-language-features/media/markdown.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/Microsoft/vscode/extensions/markdown-language-features/media/highlight.css">
+<style>
+            body {
+                font-family: -apple-system, BlinkMacSystemFont, 'Segoe WPC', 'Segoe UI', system-ui, 'Ubuntu', 'Droid Sans', sans-serif;
+                font-size: 14px;
+                line-height: 1.6;
+            }
+        </style>
+        <style>
+.task-list-item {
+    list-style-type: none;
+}
+
+.task-list-item-checkbox {
+    margin-left: -20px;
+    vertical-align: middle;
+    pointer-events: none;
+}
+</style>
+<style>
+:root {
+  --color-note: #0969da;
+  --color-tip: #1a7f37;
+  --color-warning: #9a6700;
+  --color-severe: #bc4c00;
+  --color-caution: #d1242f;
+  --color-important: #8250df;
+}
+
+</style>
+<style>
+@media (prefers-color-scheme: dark) {
+  :root {
+    --color-note: #2f81f7;
+    --color-tip: #3fb950;
+    --color-warning: #d29922;
+    --color-severe: #db6d28;
+    --color-caution: #f85149;
+    --color-important: #a371f7;
+  }
+}
+
+</style>
+<style>
+.markdown-alert {
+  padding: 0.5rem 1rem;
+  margin-bottom: 16px;
+  color: inherit;
+  border-left: .25em solid #888;
+}
+
+.markdown-alert>:first-child {
+  margin-top: 0
+}
+
+.markdown-alert>:last-child {
+  margin-bottom: 0
+}
+
+.markdown-alert .markdown-alert-title {
+  display: flex;
+  font-weight: 500;
+  align-items: center;
+  line-height: 1
+}
+
+.markdown-alert .markdown-alert-title .octicon {
+  margin-right: 0.5rem;
+  display: inline-block;
+  overflow: visible !important;
+  vertical-align: text-bottom;
+  fill: currentColor;
+}
+
+.markdown-alert.markdown-alert-note {
+  border-left-color: var(--color-note);
+}
+
+.markdown-alert.markdown-alert-note .markdown-alert-title {
+  color: var(--color-note);
+}
+
+.markdown-alert.markdown-alert-important {
+  border-left-color: var(--color-important);
+}
+
+.markdown-alert.markdown-alert-important .markdown-alert-title {
+  color: var(--color-important);
+}
+
+.markdown-alert.markdown-alert-warning {
+  border-left-color: var(--color-warning);
+}
+
+.markdown-alert.markdown-alert-warning .markdown-alert-title {
+  color: var(--color-warning);
+}
+
+.markdown-alert.markdown-alert-tip {
+  border-left-color: var(--color-tip);
+}
+
+.markdown-alert.markdown-alert-tip .markdown-alert-title {
+  color: var(--color-tip);
+}
+
+.markdown-alert.markdown-alert-caution {
+  border-left-color: var(--color-caution);
+}
+
+.markdown-alert.markdown-alert-caution .markdown-alert-title {
+  color: var(--color-caution);
+}
+
+</style>
+        
+        </head>
+        <body class="vscode-body vscode-light">
+            <span id="markdown-mermaid" aria-hidden="true" data-config="{&quot;darkModeTheme&quot;:&quot;vscode&quot;,&quot;lightModeTheme&quot;:&quot;vscode&quot;,&quot;maxTextSize&quot;:50000,&quot;clickDrag&quot;:&quot;alt&quot;,&quot;showControls&quot;:&quot;onHoverOrFocus&quot;,&quot;resizable&quot;:true,&quot;maxHeight&quot;:&quot;&quot;}"></span>
+				<h1 id="lc402--igh-软件架构">LC402 / IgH 软件架构</h1>
+<p>本程序用 IgH EtherCAT 主站驱动一台 CiA 402 伺服（默认 ESI 为雷赛 LC10E）。界面和周期循环分成两个进程，中间用一块 POSIX 共享内存交换配置、指令和状态。CiA 402 状态机是不依赖 EtherCAT 的纯逻辑，由周期进程每个总线周期调用一次。</p>
+<h2 id="进程划分">进程划分</h2>
+<table>
+<thead>
+<tr>
+<th>程序</th>
+<th>源文件</th>
+<th>职责</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>libcia402.a</code></td>
+<td><code>include/cia402.h</code>、<code>src/cia402.c</code></td>
+<td>由状态字解码状态，按目标生成一拍控制字</td>
+</tr>
+<tr>
+<td><code>cia402_test</code></td>
+<td><code>src/cia402_test.c</code></td>
+<td>状态字解码、控制字和故障复位时序的单元测试</td>
+</tr>
+<tr>
+<td><code>lc402_gui</code></td>
+<td><code>src/main_gui.cpp</code>、<code>src/MainWindow.cpp</code>、<code>src/esi_parser.cpp</code></td>
+<td>解析 ESI，选择 PDO，启动周期进程，下发目标并显示反馈</td>
+</tr>
+<tr>
+<td><code>lc402_rt</code></td>
+<td><code>src/rt_main.c</code></td>
+<td>请求 IgH 主站、映射 PDO、跑周期循环、调用状态机</td>
+</tr>
+</tbody>
+</table>
+<p><code>lc402_gui</code> 用 <code>QProcess</code> 启动同目录下的 <code>lc402_rt</code>。界面退出或点停止时，先把目标改成「断开电压」，再把共享内存里的 <code>shutdown_request</code> 置 1。周期进程收到该标志或 <code>SIGINT</code> / <code>SIGTERM</code> 后调用 <code>ecrt_release_master()</code> 退出。1.5 秒内没有退出时，界面再 <code>kill</code> 子进程。</p>
+<pre class="mermaid" style="all: unset;">flowchart LR
+  ESI["LC10E V1.04.xml"] --&gt; GUI["lc402_gui"]
+  GUI --&gt;|"config / command"| SHM["POSIX shm\n/lc402_igh_lc10e"]
+  SHM --&gt;|"status"| GUI
+  GUI --&gt;|QProcess| RT["lc402_rt\nSCHED_FIFO 80"]
+  RT --&gt; SHM
+  RT --&gt; FSM["libcia402"]
+  RT --&gt;|"PDO 0x6040 / 0x6041 ..."| IGH["IgH 主站 0"]
+  IGH --&gt; DRV["CiA402 从站"]</pre>
+<p>周期进程启动后执行 <code>mlockall(MCL_CURRENT | MCL_FUTURE)</code>，并把自己设成 <code>SCHED_FIFO</code>、优先级 80。加锁或提权失败只打印到标准错误，循环仍继续。未配置主站时按 20 ms 空转并刷新状态心跳；配置成功后按 ESI 下发的周期睡眠。</p>
+<h2 id="cia-402-状态机">CiA 402 状态机</h2>
+<p>实现在 <code>cia402_controlword()</code>。函数只看当前状态和目标，返回本拍要写进 <code>0x6040</code> 的控制字。驱动器自己走一步，下一拍用新的 <code>0x6041</code> 再算。一次调用只发一条转移命令。</p>
+<h3 id="状态字解码">状态字解码</h3>
+<p><code>cia402_state_from_statusword()</code> 取掩码 <code>0x006F</code>（bit 0、1、2、3、5、6）。bit 4 不参与状态判断。bit 5 在「未就绪」「伺服无故障」「故障反应」「故障」里是无关位，比较前会清掉。</p>
+<table>
+<thead>
+<tr>
+<th>掩码后的值</th>
+<th>状态</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>0x0000</code>，bit 5 可为 0 或 1</td>
+<td>未就绪 <code>Not ready to switch on</code></td>
+</tr>
+<tr>
+<td><code>0x0040</code>，bit 5 可为 0 或 1</td>
+<td>伺服无故障 <code>Switch on disabled</code></td>
+</tr>
+<tr>
+<td><code>0x0021</code></td>
+<td>准备接通 <code>Ready to switch on</code></td>
+</tr>
+<tr>
+<td><code>0x0023</code></td>
+<td>伺服已接通 <code>Switched on</code></td>
+</tr>
+<tr>
+<td><code>0x0027</code></td>
+<td>运行使能 <code>Operation enabled</code></td>
+</tr>
+<tr>
+<td><code>0x0007</code></td>
+<td>快速停止 <code>Quick stop active</code></td>
+</tr>
+<tr>
+<td><code>0x000F</code>，bit 5 可为 0 或 1</td>
+<td>故障反应 <code>Fault reaction active</code></td>
+</tr>
+<tr>
+<td><code>0x0008</code>，bit 5 可为 0 或 1</td>
+<td>故障 <code>Fault</code></td>
+</tr>
+<tr>
+<td>其余</td>
+<td>未知</td>
+</tr>
+</tbody>
+</table>
+<p>对得上的例子：<code>0x0627</code> 仍是运行使能（bit 10 目标到达、bit 9 远程），<code>0x0650</code> 仍是伺服无故障。</p>
+<h3 id="目标与控制字">目标与控制字</h3>
+<p>界面按钮只写目标，不直接写控制字。目标枚举：</p>
+<table>
+<thead>
+<tr>
+<th>目标</th>
+<th>界面</th>
+<th>到达条件</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>CIA402_GOAL_SWITCH_ON_DISABLED</code></td>
+<td>断开电压</td>
+<td>伺服无故障，或尚未就绪</td>
+</tr>
+<tr>
+<td><code>CIA402_GOAL_READY</code></td>
+<td>准备接通</td>
+<td>准备接通</td>
+</tr>
+<tr>
+<td><code>CIA402_GOAL_SWITCHED_ON</code></td>
+<td>伺服接通</td>
+<td>伺服已接通</td>
+</tr>
+<tr>
+<td><code>CIA402_GOAL_OPERATION</code></td>
+<td>运行使能</td>
+<td>运行使能</td>
+</tr>
+<tr>
+<td><code>CIA402_GOAL_QUICK_STOP</code></td>
+<td>快速停止</td>
+<td>快速停止，或已经回到伺服无故障</td>
+</tr>
+</tbody>
+</table>
+<p>基础命令与标准一致：断开电压 <code>0x0000</code>，快速停止 <code>0x0002</code>，Shutdown <code>0x0006</code>，Switch on <code>0x0007</code>，Enable operation <code>0x000F</code>。</p>
+<p>按当前状态选择的命令：</p>
+<table>
+<thead>
+<tr>
+<th>当前状态</th>
+<th>目标</th>
+<th>控制字</th>
+<th>对应转移</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>伺服无故障</td>
+<td>准备接通 / 伺服接通 / 运行使能</td>
+<td><code>0x0006</code></td>
+<td>2，Shutdown</td>
+</tr>
+<tr>
+<td>伺服无故障</td>
+<td>断开电压 / 快速停止</td>
+<td><code>0x0000</code></td>
+<td>保持断开电压</td>
+</tr>
+<tr>
+<td>准备接通</td>
+<td>伺服接通 / 运行使能</td>
+<td><code>0x0007</code></td>
+<td>3，Switch on</td>
+</tr>
+<tr>
+<td>准备接通</td>
+<td>准备接通</td>
+<td><code>0x0006</code></td>
+<td>保持</td>
+</tr>
+<tr>
+<td>准备接通</td>
+<td>断开电压 / 快速停止</td>
+<td><code>0x0000</code></td>
+<td>7</td>
+</tr>
+<tr>
+<td>伺服已接通</td>
+<td>运行使能</td>
+<td><code>0x000F</code></td>
+<td>4，Enable operation</td>
+</tr>
+<tr>
+<td>伺服已接通</td>
+<td>伺服已接通</td>
+<td><code>0x0007</code></td>
+<td>保持</td>
+</tr>
+<tr>
+<td>伺服已接通</td>
+<td>准备接通</td>
+<td><code>0x0006</code></td>
+<td>6</td>
+</tr>
+<tr>
+<td>伺服已接通</td>
+<td>断开电压 / 快速停止</td>
+<td><code>0x0000</code></td>
+<td>10。停机不先使能</td>
+</tr>
+<tr>
+<td>运行使能</td>
+<td>运行使能</td>
+<td><code>0x000F</code>，可加 bit 4/5/8</td>
+<td>保持使能</td>
+</tr>
+<tr>
+<td>运行使能</td>
+<td>伺服已接通</td>
+<td><code>0x0007</code></td>
+<td>5</td>
+</tr>
+<tr>
+<td>运行使能</td>
+<td>准备接通</td>
+<td><code>0x0006</code></td>
+<td>8</td>
+</tr>
+<tr>
+<td>运行使能</td>
+<td>断开电压</td>
+<td><code>0x0000</code></td>
+<td>9</td>
+</tr>
+<tr>
+<td>运行使能</td>
+<td>快速停止</td>
+<td><code>0x0002</code></td>
+<td>11</td>
+</tr>
+<tr>
+<td>快速停止</td>
+<td>运行使能</td>
+<td><code>0x000F</code></td>
+<td>16，重新使能</td>
+</tr>
+<tr>
+<td>快速停止</td>
+<td>快速停止</td>
+<td><code>0x0002</code></td>
+<td>保持</td>
+</tr>
+<tr>
+<td>快速停止</td>
+<td>其余目标</td>
+<td><code>0x0000</code></td>
+<td>12，再按目标往上爬，中途不使能</td>
+</tr>
+<tr>
+<td>未就绪 / 故障 / 故障反应 / 未知</td>
+<td>任意</td>
+<td><code>0x0000</code></td>
+<td>等待驱动器自己离开该状态</td>
+</tr>
+</tbody>
+</table>
+<p>快速停止这条目标在「尚未使能」的状态里只发 <code>0x0000</code>，不会为了停机而先发使能。</p>
+<p>运行使能且目标仍是运行使能时，控制字还会带上运动位：</p>
+<ul>
+<li>bit 4 <code>pp_new_setpoint</code>：PP 新设定点</li>
+<li>bit 5 <code>pp_change_immediately</code>：立即更换设定点</li>
+<li>bit 8 <code>halt</code>：暂停</li>
+</ul>
+<p>三个位都置位时控制字为 <code>0x013F</code>。</p>
+<h3 id="故障复位">故障复位</h3>
+<p><code>cia402_request_fault_reset()</code> 把 <code>fault_reset_phase</code> 设为 1。之后的 <code>cia402_controlword()</code> 不再走上表，先输出 <code>0x0080</code>（bit 7 为 1）约 10 ms，再输出 <code>0x0000</code> 约 10 ms，然后回到空闲。bit 7 必须先拉高再拉低，下一次复位才能再次产生上升沿。复位期间 <code>elapsed_ms</code> 为 0 时按 1 ms 计。</p>
+<h3 id="周期进程里的附加策略">周期进程里的附加策略</h3>
+<p>状态机本身不看总线。<code>cyclic_once()</code> 在调用它之前先处理这些情况：</p>
+<ul>
+<li>工作计数器完整、从站 AL 为 <code>0x08</code>（OP）且 online，才算本拍帧有效。</li>
+<li>丢帧时域镜像可能是 0。有过有效采样后，200 ms 内继续用上一拍状态字和实际位置，控制字也保持上一拍，避免把丢帧当成状态字 <code>0x0000</code> 再写出断开电压。</li>
+<li>超过 200 ms 仍无有效帧时，目标强制为断开电压，控制字写 <code>0x0000</code>。</li>
+<li>从非故障进入故障时，目标降为断开电压。</li>
+<li>界面心跳（<code>CLOCK_MONOTONIC</code> 毫秒）超过 2 秒，且当前已是运行使能，目标改为快速停止。</li>
+<li>目标未到达且不在故障复位中，同一状态持续超过 2 秒，状态里的 <code>timed_out</code> 置位。这一拍的控制字算法不变。</li>
+<li>刚进入运行使能时锁存实际位置。<code>target_seq</code> 没变之前，目标位置 PDO 跟着实际位置走。界面改位置或点动使 <code>target_seq</code> 加一后，才把 <code>0x607A</code> 写成新目标。</li>
+<li>未使能且本拍帧有效时，目标位置写成实际位置，目标速度和目标转矩写 0。</li>
+<li>PP 模式（mode = 1）且已使能时，<code>pp_trigger_seq</code> 变化就把控制字 bit 4 拉高。状态字 bit 12（设定点确认）变 1，或等待超过 500 ms，再把 bit 4 拉低。</li>
+</ul>
+<p>运动对象与模式：</p>
+<table>
+<thead>
+<tr>
+<th>索引</th>
+<th>方向</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>0x6040</code></td>
+<td>Rx</td>
+<td>控制字，映射里必须有</td>
+</tr>
+<tr>
+<td><code>0x6041</code></td>
+<td>Tx</td>
+<td>状态字，映射里必须有</td>
+</tr>
+<tr>
+<td><code>0x6060</code></td>
+<td>Rx</td>
+<td>运行模式。激活前还会用 SDO 写成 8（CSP）</td>
+</tr>
+<tr>
+<td><code>0x6061</code></td>
+<td>Tx</td>
+<td>模式显示</td>
+</tr>
+<tr>
+<td><code>0x607A</code></td>
+<td>Rx</td>
+<td>目标位置</td>
+</tr>
+<tr>
+<td><code>0x60FF</code></td>
+<td>Rx</td>
+<td>目标速度</td>
+</tr>
+<tr>
+<td><code>0x6071</code></td>
+<td>Rx</td>
+<td>目标转矩</td>
+</tr>
+<tr>
+<td><code>0x6064</code></td>
+<td>Tx</td>
+<td>实际位置</td>
+</tr>
+<tr>
+<td><code>0x606C</code></td>
+<td>Tx</td>
+<td>实际速度</td>
+</tr>
+<tr>
+<td><code>0x6077</code></td>
+<td>Tx</td>
+<td>实际转矩</td>
+</tr>
+<tr>
+<td><code>0x603F</code></td>
+<td>Tx</td>
+<td>错误码</td>
+</tr>
+</tbody>
+</table>
+<p>界面可选模式：CSP 8、CSV 9、CST 10、PP 1。<code>0x6060</code> 在 PDO 里时，每拍按指令里的模式重写。</p>
+<h2 id="igh-主站调用">IgH 主站调用</h2>
+<p>头文件来自 <code>/usr/src/ethercat-dkms-1.6.9/include/ecrt.h</code>，<code>lc402_rt</code> 链接 <code>ethercat</code>、<code>rt</code>、<code>pthread</code>。只用主站 0、一个从站、一个过程数据域。</p>
+<h3 id="配置">配置</h3>
+<p>界面把一份 <code>lc402_config_t</code> 写入共享内存。<code>config.seq</code> 相对上次应用的序号发生变化，并且 <code>config.magic == 0x3143324C</code> 时，周期进程先 <code>ecrt_release_master()</code>，再执行 <code>configure()</code>：</p>
+<ol>
+<li><code>ecrt_request_master(0)</code></li>
+<li><code>ecrt_master_create_domain()</code></li>
+<li><code>ecrt_master_slave_config(master, alias, position, vendor_id, product_code)</code></li>
+<li>用配置里的 Rx/Tx 条目填 <code>ec_pdo_entry_info_t</code>，两条 PDO 分别用 <code>rx_pdo_index</code>、<code>tx_pdo_index</code></li>
+<li>同步管理器：
+<ul>
+<li>SM0 输出、无 PDO、看门狗关（邮箱）</li>
+<li>SM1 输入、无 PDO、看门狗关（邮箱）</li>
+<li>SM2 输出、挂 1 条 RxPDO、看门狗开</li>
+<li>SM3 输入、挂 1 条 TxPDO、看门狗关</li>
+<li>以 <code>index = 0xff</code> 结束</li>
+</ul>
+</li>
+<li><code>ecrt_slave_config_pdos(sc, EC_END, syncs)</code></li>
+<li><code>ecrt_slave_config_sdo8(sc, 0x6060, 0, 8)</code>，上电默认 CSP</li>
+<li>每个条目 <code>ecrt_slave_config_reg_pdo_entry()</code>，记下域内字节偏移</li>
+<li>勾选 DC 且 <code>dc_assign_activate != 0</code> 时，<code>ecrt_slave_config_dc(sc, assign, period_ns, shift_ns, 0, 0)</code>。Sync1 周期和移相为 0</li>
+<li><code>ecrt_master_activate()</code>，再用 <code>ecrt_domain_data()</code> 取得过程数据指针</li>
+</ol>
+<p>周期小于 250 µs 时按 1 ms 跑。Rx 或 Tx 为空、条目超过 24、或映射里没有 <code>0x6040</code> / <code>0x6041</code>，配置失败并释放主站。失败原因写进 <code>status.detail</code>。</p>
+<p>ESI 由 <code>EsiParser</code> 读 XML。设备身份、<code>0x1C12</code> / <code>0x1C13</code> 上电分配、对象字典默认映射和 DC <code>AssignActivate</code> 都从文件来。界面可以选择 ESI 里的 PDO 条目，或对象字典上的默认映射。</p>
+<h3 id="周期">周期</h3>
+<p>睡眠用 <code>clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME)</code>，每拍把唤醒点加上 <code>period_ns</code>。醒来后的调用顺序：</p>
+<ol>
+<li><code>ecrt_master_application_time(master, wakeup_ns)</code></li>
+<li><code>ecrt_master_receive()</code></li>
+<li><code>ecrt_domain_process()</code></li>
+<li><code>ecrt_domain_state()</code>、<code>ecrt_master_state()</code>、<code>ecrt_slave_config_state()</code></li>
+<li>用 <code>EC_READ_*</code> 读状态字和实际值，调用状态机，用 <code>EC_WRITE_*</code> 写控制字、模式和目标值</li>
+<li>使能 DC 时：<code>ecrt_master_sync_reference_clock_to()</code> 把从站参考时钟对齐到 <code>CLOCK_MONOTONIC</code>，再 <code>ecrt_master_sync_slave_clocks()</code></li>
+<li><code>ecrt_domain_queue()</code></li>
+<li><code>ecrt_master_send()</code></li>
+<li>把本拍结果写入 <code>status</code> 并发布</li>
+</ol>
+<p>读 PDO 时 8 位及以下用 <code>EC_READ_U8</code> / <code>EC_READ_S8</code>，16 位用 16 位宏，更宽按 32 位读。写操作同样按位宽选择宏。周期里这些 <code>ecrt_*</code> 的返回值没有再判断。</p>
+<h3 id="运动指令怎样进主站">运动指令怎样进主站</h3>
+<p>周期运动不走邮箱，也不每拍下发 SDO。界面给出的模式、目标位置、目标速度、目标转矩和控制字，都写进过程数据域，由一条逻辑读/写（LRW）数据报带上总线。<code>0x6060 = 8</code> 的 SDO 只在激活主站时下载一次，用来给从站一个上电默认模式；之后模式若映射在 PDO 里，每拍由 <code>0x6060</code> 覆盖。</p>
+<p><code>lc402_rt</code> 链的是用户态 <code>libethercat</code>。它打开 <code>/dev/EtherCAT0</code>，配置和收发都通过 <code>ioctl</code> 交给内核主站。过程数据本身不经过 <code>ioctl</code> 拷贝：<code>ecrt_master_activate()</code> 成功后，库用 <code>mmap</code> 把内核里的域内存映射进本进程，<code>ecrt_domain_data()</code> 只返回这个映射里的指针。<code>EC_WRITE_*</code> 写的就是内核数据报的负载页。</p>
+<p>激活时内核做三件事（<code>ec_ioctl_activate</code>）：</p>
+<ol>
+<li><code>vmalloc</code> 一块过程数据，大小是全部域的字节数之和。</li>
+<li>把这块内存设成域的外部过程数据。本程序同时有 Rx 和 Tx，域因此编成一条 LRW 数据报，数据报的 <code>data</code> 指向这块内存。</li>
+<li>调用内核的 <code>ecrt_master_activate()</code>，算出逻辑地址和期望工作计数器，并把 PDO 映射下到从站。</li>
+</ol>
+<p>用户态库接着 <code>mmap(fd, PROT_READ|PROT_WRITE, MAP_SHARED)</code>，再按每个域的偏移把 <code>ecrt_domain_data()</code> 指到同一块页上。所以周期进程里的 <code>rt-&gt;pd</code> 和内核数据报负载是同一片内存。</p>
+<p>一拍里和运动有关的内存布局由 <code>ecrt_slave_config_reg_pdo_entry()</code> 的返回偏移决定。<code>write_pdo()</code> / <code>read_pdo()</code> 用这个偏移加上位宽选宏：</p>
+<table>
+<thead>
+<tr>
+<th>对象</th>
+<th>何时写入 <code>rt-&gt;pd</code></th>
+<th>内容</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>0x6040</code> 控制字</td>
+<td>每拍都写</td>
+<td>状态机给出的控制字；丢帧但总线仍算有效时沿用上一拍</td>
+</tr>
+<tr>
+<td><code>0x6060</code> 模式</td>
+<td>映射存在时每拍写</td>
+<td><code>command.mode</code>（8/9/10/1）</td>
+</tr>
+<tr>
+<td><code>0x607A</code> 目标位置</td>
+<td>已使能且总线有效</td>
+<td><code>held_position</code>。刚使能时等于实际位置，<code>target_seq</code> 变化后才换成界面目标</td>
+</tr>
+<tr>
+<td><code>0x60FF</code> 目标速度</td>
+<td>同上</td>
+<td><code>command.target_velocity</code></td>
+</tr>
+<tr>
+<td><code>0x6071</code> 目标转矩</td>
+<td>同上</td>
+<td><code>command.target_torque</code></td>
+</tr>
+<tr>
+<td>后三个对象</td>
+<td>未使能但本拍帧有效</td>
+<td>目标位置写成实际位置，速度和转矩写 0</td>
+</tr>
+</tbody>
+</table>
+<p>PP 的新设定点不是单独一帧。它是控制字 bit 4，和 <code>0x607A</code> 在同一拍 PDO 里一起发出。</p>
+<p>收发顺序固定，不能对调。<code>ecrt_master_receive()</code> 把返回帧里的 LRW 负载拷回同一块域内存，输入区和输出区都会被覆盖。所以先读 <code>0x6041</code>、<code>0x6064</code> 等，再写本拍的控制字和目标值，最后排队并发送。先写再收会把刚写的目标值盖掉。</p>
+<pre class="mermaid" style="all: unset;">sequenceDiagram
+  participant GUI as lc402_gui
+  participant SHM as 共享内存 command
+  participant RT as lc402_rt
+  participant PD as 域内存 rt-&gt;pd
+  participant K as 内核主站 /dev/EtherCAT0
+  participant NIC as 网卡
+
+  GUI-&gt;&gt;SHM: 目标位置、模式、goal_seq
+  RT-&gt;&gt;SHM: lc402_seq_load
+  RT-&gt;&gt;RT: cia402_controlword
+  RT-&gt;&gt;K: ioctl RECEIVE
+  K-&gt;&gt;PD: 拷回上一拍 LRW 负载
+  RT-&gt;&gt;PD: EC_READ 状态字、实际位置
+  RT-&gt;&gt;PD: EC_WRITE 控制字、模式、目标值
+  RT-&gt;&gt;K: ioctl DOMAIN_QUEUE
+  RT-&gt;&gt;K: ioctl SEND
+  K-&gt;&gt;NIC: 把数据报打进以太网帧
+  NIC--&gt;&gt;K: 从站改写输入区后送回</pre>
+<p><code>ecrt_master_send()</code> 在内核里把已排队的数据报装进以太网帧：数据报头、<code>memcpy</code> 负载、工作计数器清零，再 <code>ec_device_send()</code> 交给网卡。负载就是上面那块域内存，因此本拍写入的控制字和目标值会原样出现在 LRW 数据里。返回帧由 <code>ecrt_master_receive()</code> 收上来；LRW 不是纯写命令，内核会把返回负载拷回 <code>datagram-&gt;data</code>，也就是同一块 <code>rt-&gt;pd</code>。<code>ecrt_domain_process()</code> 只根据工作计数器判断这拍交换是否完整，不再搬一次 PDO 字节。</p>
+<p>DC 的两步不携带运动量。<code>ecrt_master_sync_reference_clock_to()</code> 和 <code>ecrt_master_sync_slave_clocks()</code> 各往主站队列里放一条时钟数据报，跟在同一拍的 <code>ecrt_master_send()</code> 里和 PDO 帧一起出去，用来对齐 SYNC0。应用时间在循环开头用 <code>ecrt_master_application_time()</code> 设成这一拍的唤醒时刻。</p>
+<h3 id="ecrth-中实际用到的接口"><code>ecrt.h</code> 中实际用到的接口</h3>
+<p>下面每条都出现在 <code>src/rt_main.c</code>。头文件是 IgH 1.6.9 的 <code>ecrt.h</code>。用户态库把多数调用转成对 <code>/dev/EtherCAT0</code> 的 <code>ioctl</code>；<code>ecrt_domain_data()</code> 和 <code>EC_READ_*</code> / <code>EC_WRITE_*</code> 只碰已经映射好的内存。</p>
+<p>配置阶段，主站还没激活，这些调用不能放在实时循环里：</p>
+<table>
+<thead>
+<tr>
+<th>接口</th>
+<th>作用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ecrt_request_master(0)</code></td>
+<td>用户态里等于 <code>ecrt_open_master(0)</code> 再 <code>ecrt_master_reserve()</code>。打开 <code>/dev/EtherCAT0</code> 并独占主站 0。失败返回 <code>NULL</code>，通常是已有程序占着主站。</td>
+</tr>
+<tr>
+<td><code>ecrt_master_create_domain()</code></td>
+<td>建一个过程数据域。之后注册的 PDO 条目都进这个域，收发时合成数据报。激活前调用，会分配内存。</td>
+</tr>
+<tr>
+<td><code>ecrt_master_slave_config(master, alias, position, vendor, product)</code></td>
+<td>按别名和站号建立从站配置。本程序 <code>alias</code> 来自配置，界面启动时站号来自界面上的位置。别名为 0 时，<code>position</code> 就是环上位置。厂商号或产品号和网上从站不一致时，主站拒绝配置这台从站。</td>
+</tr>
+<tr>
+<td><code>ecrt_slave_config_pdos(sc, EC_END, syncs)</code></td>
+<td>一次写完同步管理器、PDO 分配和 PDO 映射。<code>EC_END</code> 表示一直处理到 <code>index == 0xff</code> 的结束项。成功返回 0。映射内容来自界面选中的 ESI 条目，不在运行中改。</td>
+</tr>
+<tr>
+<td><code>ecrt_slave_config_sdo8(sc, 0x6060, 0, 8)</code></td>
+<td>把一条 8 位 SDO 配置存进从站配置。主站每次把从站配进 PREOP/SAFEOP 时下载它，激活时会下一次，从站掉电重连后也会再下。这里固定写成 CSP（8）。PDO 分配对象 <code>0x1C12</code>/<code>0x1C13</code> 不用这个函数写，它们由上面的 <code>ecrt_slave_config_pdos()</code> 负责。</td>
+</tr>
+<tr>
+<td><code>ecrt_slave_config_reg_pdo_entry(sc, index, subindex, domain, &amp;bit)</code></td>
+<td>在已分配的 PDO 里查找该条目，把它所在的同步管理器挂到域上，并返回该条目在域内存中的字节偏移。条目必须按字节对齐，否则传了 <code>bit_position</code> 仍会失败。本程序把偏移存进 <code>rt-&gt;off[]</code>，运动量后来就写在这些偏移上。激活前调用。</td>
+</tr>
+<tr>
+<td><code>ecrt_slave_config_dc(sc, assign, sync0_cycle, sync0_shift, 0, 0)</code></td>
+<td>设置 DC 的 AssignActivate、SYNC0 周期和移相。AssignActivate 来自 ESI。SYNC0 周期等于总线周期，移相来自界面。SYNC1 的周期和移相都传 0；头文件写明 <code>sync1_shift</code> 会被忽略。不调用则从站不做 DC。</td>
+</tr>
+<tr>
+<td><code>ecrt_master_activate()</code></td>
+<td>配置结束。内核分配域和数据报，计算 FMMU 逻辑地址，并开始把配置应用到网络。返回之后，收发改由本进程负责，主站自己的空闲线程不再代发应用数据。这个函数会分配内存，放在实时循环外面。用户态实现接着 <code>mmap</code> 过程数据，并用 <code>EC_IOCTL_DOMAIN_OFFSET</code> 填好每个域的指针。</td>
+</tr>
+<tr>
+<td><code>ecrt_domain_data(domain)</code></td>
+<td>返回域的过程数据首地址。用户态必须在激活之后调用。本进程里它就是 <code>mmap</code> 得到的那块内存加域偏移，类型是 <code>uint8_t *</code>。</td>
+</tr>
+<tr>
+<td><code>ecrt_release_master()</code></td>
+<td>释放主站。若已经激活，内部会先反激活，从站配置、域和过程数据指针全部失效。退出、以及应用一份新配置之前都会调用。不能放在实时路径里。</td>
+</tr>
+</tbody>
+</table>
+<p>随配置一起填写、由 <code>ecrt_slave_config_pdos()</code> 消费的类型和常量：</p>
+<table>
+<thead>
+<tr>
+<th>符号</th>
+<th>作用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ec_pdo_entry_info_t</code></td>
+<td>一个映射条目：索引、子索引、位长。</td>
+</tr>
+<tr>
+<td><code>ec_pdo_info_t</code></td>
+<td>一条 PDO：索引、条目数、条目数组。</td>
+</tr>
+<tr>
+<td><code>ec_sync_info_t</code></td>
+<td>一个同步管理器：编号、方向、挂接的 PDO、看门狗。</td>
+</tr>
+<tr>
+<td><code>EC_DIR_OUTPUT</code></td>
+<td>主站写出。SM0、SM2 使用。运动指令在 SM2。</td>
+</tr>
+<tr>
+<td><code>EC_DIR_INPUT</code></td>
+<td>主站读入。SM1、SM3 使用。状态字在 SM3。</td>
+</tr>
+<tr>
+<td><code>EC_WD_ENABLE</code></td>
+<td>打开该同步管理器的看门狗。只加在 SM2，过程数据输出中断后从站能自己退出运行。</td>
+</tr>
+<tr>
+<td><code>EC_WD_DISABLE</code></td>
+<td>关闭看门狗。邮箱 SM0/SM1 和输入 SM3 使用。</td>
+</tr>
+<tr>
+<td><code>EC_END</code></td>
+<td>传给 <code>ecrt_slave_config_pdos()</code> 的个数，表示以 <code>0xff</code> 结尾，不靠调用者再数一遍。</td>
+</tr>
+</tbody>
+</table>
+<p>每个总线周期调用的接口：</p>
+<table>
+<thead>
+<tr>
+<th>接口</th>
+<th>作用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ecrt_master_application_time(master, app_time)</code></td>
+<td>把应用时间告诉主站，单位是纳秒。主站不自己累加，所以每拍都要给。这个时间决定从站 SYNC0/SYNC1 的相位，也参与系统时间偏移和 DC 参考时钟同步。头文件要求放在循环里固定的位置；本程序放在睡眠醒来之后、收帧之前，传入值是这一拍的绝对唤醒时刻。</td>
+</tr>
+<tr>
+<td><code>ecrt_master_receive()</code></td>
+<td>从网卡取回帧，按数据报索引匹配，把读到的负载拷进数据报内存。LRW 会拷回，因此域内存里的状态字和实际值在这一刻更新。已超时仍未返回的数据报被标成超时并移出队列。激活之后由实时程序每拍调用。</td>
+</tr>
+<tr>
+<td><code>ecrt_domain_process()</code></td>
+<td>汇总这个域各数据报的工作计数器，供随后的 <code>ecrt_domain_state()</code> 使用。必须在 <code>ecrt_master_receive()</code> 之后。它不负责把运动字节从帧里拆出来，那一步已经在接收时完成。</td>
+</tr>
+<tr>
+<td><code>ecrt_domain_state(domain, &amp;state)</code></td>
+<td>读出域状态。<code>working_counter</code> 是上一拍的工作计数器，<code>wc_state</code> 为 <code>EC_WC_ZERO</code>、<code>EC_WC_INCOMPLETE</code> 或 <code>EC_WC_COMPLETE</code>。本程序用 <code>EC_WC_COMPLETE</code> 作为「本拍帧有效」的条件之一。</td>
+</tr>
+<tr>
+<td><code>ecrt_master_state(master, &amp;state)</code></td>
+<td>读主站总状态：<code>slaves_responding</code>、全体从站 AL 状态位、<code>link_up</code>。界面上的链路和响应从站数来自这里。</td>
+</tr>
+<tr>
+<td><code>ecrt_slave_config_state(sc, &amp;state)</code></td>
+<td>读这一份从站配置对应的状态：<code>online</code>、<code>operational</code>、<code>al_state</code>。<code>al_state</code> 按位编码，OP 是 <code>0x08</code>。主站状态机会晚几拍才刷新它。过程数据是否交换完整仍以 <code>ecrt_domain_state()</code> 为准。</td>
+</tr>
+<tr>
+<td><code>ecrt_master_sync_reference_clock_to(master, time)</code></td>
+<td>排队一条数据报，把 DC 参考时钟对齐到传入的时间。本程序传入调用时刻的 <code>CLOCK_MONOTONIC</code> 纳秒，只在勾选 DC 时调用。没有参考时钟时内核返回 <code>-ENXIO</code>。</td>
+</tr>
+<tr>
+<td><code>ecrt_master_sync_slave_clocks(master)</code></td>
+<td>再排队一条数据报，把各从站时钟对齐到参考时钟。同样只在 DC 打开时调用，并且要在 <code>ecrt_master_send()</code> 之前，这样才会进本拍的帧。</td>
+</tr>
+<tr>
+<td><code>ecrt_domain_queue()</code></td>
+<td>把本域的数据报放进主站发送队列，标记给下一次 <code>ecrt_master_send()</code>。不调用就不会发 PDO。排队前域内存里必须已经写好本拍控制字和目标值。</td>
+</tr>
+<tr>
+<td><code>ecrt_master_send()</code></td>
+<td>把队列中的数据报装进以太网帧并交给网卡。激活之后每拍由本进程调用。同一拍里主站状态机产生的非应用数据报也会被插进这次发送。</td>
+</tr>
+</tbody>
+</table>
+<p>读写域内存的宏。它们只做小端访问，不进内核：</p>
+<table>
+<thead>
+<tr>
+<th>宏</th>
+<th>本程序里的用途</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>EC_READ_U8</code> / <code>EC_READ_S8</code></td>
+<td>位长不超过 8 的对象。模式显示 <code>0x6061</code> 按有符号读。</td>
+</tr>
+<tr>
+<td><code>EC_READ_U16</code> / <code>EC_READ_S16</code></td>
+<td>状态字 <code>0x6041</code>、错误码 <code>0x603F</code> 按无符号；转矩 <code>0x6077</code> 按有符号。</td>
+</tr>
+<tr>
+<td><code>EC_READ_U32</code> / <code>EC_READ_S32</code></td>
+<td>实际位置 <code>0x6064</code>、实际速度 <code>0x606C</code> 按有符号 32 位。</td>
+</tr>
+<tr>
+<td><code>EC_WRITE_U8</code> / <code>EC_WRITE_S8</code></td>
+<td>模式 <code>0x6060</code> 按有符号 8 位写。<code>EC_WRITE_S8</code> 就是 <code>EC_WRITE_U8</code>。</td>
+</tr>
+<tr>
+<td><code>EC_WRITE_U16</code> / <code>EC_WRITE_S16</code></td>
+<td>控制字 <code>0x6040</code> 按无符号 16 位；目标转矩 <code>0x6071</code> 按有符号。</td>
+</tr>
+<tr>
+<td><code>EC_WRITE_U32</code> / <code>EC_WRITE_S32</code></td>
+<td>目标位置 <code>0x607A</code>、目标速度 <code>0x60FF</code> 按有符号 32 位。<code>EC_WRITE_S32</code> 就是 <code>EC_WRITE_U32</code>，写入前转成小端。</td>
+</tr>
+</tbody>
+</table>
+<p>16 位和 32 位宏在小端机器上不交换字节，和 EtherCAT 线上的小端一致。位长大于 16 时本程序一律按 32 位读写。</p>
+<p>配合这些调用读回来的状态字段：</p>
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ec_domain_state_t.wc_state</code></td>
+<td><code>EC_WC_COMPLETE</code> 表示注册过的过程数据全部交换到。</td>
+</tr>
+<tr>
+<td><code>ec_master_state_t.link_up</code></td>
+<td>至少一条以太网链路是 UP。</td>
+</tr>
+<tr>
+<td><code>ec_master_state_t.slaves_responding</code></td>
+<td>当前有响应的从站数。</td>
+</tr>
+<tr>
+<td><code>ec_slave_config_state_t.online</code></td>
+<td>这份配置对应的从站在线上。</td>
+</tr>
+<tr>
+<td><code>ec_slave_config_state_t.al_state</code></td>
+<td>1 INIT，2 PREOP，4 SAFEOP，8 OP。运动 PDO 在 OP 才按配置交换。</td>
+</tr>
+</tbody>
+</table>
+<h2 id="跨进程通信">跨进程通信</h2>
+<p>两个进程映射同一块 POSIX 共享内存，名字是 <code>/lc402_igh_lc10e</code>（即 <code>/dev/shm/lc402_igh_lc10e</code>）。权限 <code>0666</code>。任一方都可以 <code>shm_open(O_CREAT)</code>；长度不足 <code>sizeof(lc402_shm_t)</code> 时 <code>ftruncate</code> 后再 <code>mmap(MAP_SHARED)</code>。界面在首次启动周期时创建；若顶层 <code>magic</code> 还不是 <code>0x3143324C</code>，界面会把整块清零并写上 magic。</p>
+<pre><code class="language-c"><span class="hljs-keyword">typedef</span> <span class="hljs-class"><span class="hljs-keyword">struct</span> {</span>
+    <span class="hljs-type">uint32_t</span> magic;
+    <span class="hljs-type">uint32_t</span> shutdown_request; <span class="hljs-comment">/* 界面原子写，周期进程原子读 */</span>
+    <span class="hljs-type">lc402_config_t</span> config;     <span class="hljs-comment">/* 界面写，周期进程读 */</span>
+    <span class="hljs-type">lc402_command_t</span> command;   <span class="hljs-comment">/* 界面写，周期进程读 */</span>
+    <span class="hljs-type">lc402_status_t</span> status;     <span class="hljs-comment">/* 周期进程写，界面读 */</span>
+} <span class="hljs-type">lc402_shm_t</span>;
+</code></pre>
+<p>没有互斥锁。<code>config</code>、<code>command</code>、<code>status</code> 各用自己开头的 <code>seq</code> 做序号锁，读多写一。约定每个区域只有一个写者。</p>
+<p>写（<code>lc402_seq_store</code>）：</p>
+<ol>
+<li>读出当前 <code>seq</code></li>
+<li>把它写成 <code>seq + 1</code>（奇数表示正在写）</li>
+<li>release 栅栏</li>
+<li><code>memcpy</code> 序号之后的负载</li>
+<li>release 栅栏</li>
+<li>把 <code>seq</code> 写成 <code>seq + 2</code>（偶数表示稳定），用 release 存储</li>
+</ol>
+<p>读（<code>lc402_seq_load</code>）最多试 8 次：</p>
+<ol>
+<li>acquire 读 <code>seq</code></li>
+<li>奇数则重试</li>
+<li>整结构 <code>memcpy</code> 到本地副本</li>
+<li>acquire 栅栏后再读一次 <code>seq</code></li>
+<li>两次序号相等且为偶数则成功</li>
+</ol>
+<p>8 次都撞上写者时返回 0。界面轮询失败就跳过这一拍显示；周期进程读指令失败时使用本拍清零后的局部 <code>cmd</code>（目标序号为 0，不会被当成新边沿）。</p>
+<p><code>shutdown_request</code> 不在序号锁里。界面用 <code>__ATOMIC_RELEASE</code> 存储，周期进程用 <code>__ATOMIC_ACQUIRE</code> 读取。</p>
+<h3 id="指令里的序号边沿">指令里的序号边沿</h3>
+<p><code>lc402_command_t</code> 里除了整包 <code>seq</code>，还有四个业务序号。周期进程只在序号变化时动作，避免界面每 50 ms 重发同一条命令：</p>
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>谁递增</th>
+<th>周期进程做什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>goal</code> + <code>goal_seq</code></td>
+<td>状态按钮、停止</td>
+<td>总线有效时更新 <code>fsm.goal</code></td>
+</tr>
+<tr>
+<td><code>fault_reset_seq</code></td>
+<td>故障复位</td>
+<td><code>cia402_request_fault_reset()</code></td>
+</tr>
+<tr>
+<td><code>target_seq</code></td>
+<td>改目标位置、点动、PP 触发</td>
+<td>解除位置保持，采用新的 <code>target_position</code></td>
+</tr>
+<tr>
+<td><code>pp_trigger_seq</code></td>
+<td>PP 触发定位</td>
+<td>已使能且模式为 1 时拉高控制字 bit 4</td>
+</tr>
+<tr>
+<td><code>heartbeat_ms</code></td>
+<td>每次 <code>publishCommand</code></td>
+<td>超过 2 秒未更新则快速停止</td>
+</tr>
+</tbody>
+</table>
+<p>界面定时器 50 ms 一次 <code>poll()</code>。周期进程还在跑时，这次轮询会再次 <code>publishCommand(false)</code>，从而刷新心跳，但不增加 <code>target_seq</code>。然后 <code>lc402_seq_load</code> 读状态，刷新状态名、链路、AL、工作计数器、控制字、状态字、位置速度转矩和 <code>detail</code> 文本。</p>
+<p>配置也走同一套序号锁。<code>startCycle()</code> 填厂商号、产品号、站号、周期、DC、Rx/Tx 条目后 <code>lc402_seq_store</code>。周期进程用 <code>cfg.seq != applied</code> 识别新配置，应用成功后把 <code>status.config_applied</code> 设成该序号。</p>
+<h3 id="一次启动的顺序">一次启动的顺序</h3>
+<ol>
+<li>界面解析 ESI，用户选定设备和 PDO。</li>
+<li><code>startCycle()</code> 创建共享内存，写入 <code>config</code>，清掉 <code>shutdown_request</code>，写一拍当前 <code>command</code>。</li>
+<li><code>QProcess</code> 启动 <code>lc402_rt</code>。</li>
+<li>周期进程映射同一块内存，看到新的 <code>config.seq</code> 后按上面的步骤激活主站。</li>
+<li>进入绝对时间循环：收帧、跑状态机、写 PDO、发帧、发布 <code>status</code>。</li>
+<li>界面每 50 ms 读 <code>status</code>，用户按钮只改 <code>command</code> 里的目标和序号。</li>
+<li>停止时先写断开电压目标，再置 <code>shutdown_request</code>。周期进程退回 PREOP 之前会 <code>ecrt_release_master()</code>，并把 <code>master_active</code> 清 0。</li>
+</ol>
+
+            
+            
+        </body>
+        </html>
