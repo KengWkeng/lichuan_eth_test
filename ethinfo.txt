@@ -1,0 +1,244 @@
+LC10E_V1.04  EtherCAT PDO 映射参数
+采集时间: 2026-11-09 16:17
+从站: Master0 Slave0  绝对位置 0  状态 PREOP  标志 +
+身份: Vendor 0x00000766  Product 0x00000402  Revision 0x00000204  Serial 0x00000000
+设备名: LC10E_V1.04   协议: CoE
+命令:
+  ethercat slaves -v -p 0
+  ethercat pdos -p 0
+  ethercat upload -p 0 <index> <subindex>
+
+读这份文件时先看下面三行，后面是原始输出。
+
+1. ethercat pdos（主站空闲扫描，内容来自 SII）:
+   SM2 RxPDO 0x1600    5 个条目，104 bit / 13 byte
+   SM3 TxPDO 0x1A00    8 个条目，184 bit / 23 byte
+2. 对象字典里当前的 PDO 分配（SDO 上传）和上面不同:
+   0x1C12:01 = 0x1702    RxPDO 当前分配
+   0x1C13:01 = 0x1B02    TxPDO 当前分配
+3. 0x1600 和 0x1A00 在驱动里是标准 uint32 映射，已解码。
+   0x1701–0x1705、0x1B01–0x1B04 的 SDO 信息不是统一的 uint32，
+   驱动按字典里的实际位宽返回。能构成映射字的已解码，其余保留原始值。
+   0x1704:09 字典写成 76 bit，无法上传。
+
+
+========================================================================
+A. 扫描到的 PDO    ethercat pdos -p 0
+========================================================================
+SM0: PhysAddr 0x1000, DefaultSize  128, ControlRegister 0x26, Enable 1
+SM1: PhysAddr 0x1100, DefaultSize  128, ControlRegister 0x22, Enable 1
+SM2: PhysAddr 0x1200, DefaultSize    0, ControlRegister 0x64, Enable 1
+  RxPDO 0x1600 "1st receive PDO Mapping"
+    PDO entry 0x6040:00, 16 bit, "Control Word"
+    PDO entry 0x607a:00, 32 bit, "Target Position"
+    PDO entry 0x60b8:00, 16 bit, "Touch probe function"
+    PDO entry 0x6060:00,  8 bit, "Modes of Operation"
+    PDO entry 0x60ff:00, 32 bit, "Target Velocity"
+SM3: PhysAddr 0x1300, DefaultSize    0, ControlRegister 0x20, Enable 1
+  TxPDO 0x1a00 "csp/csv TxPDO"
+    PDO entry 0x603f:00, 16 bit, "Error Code"
+    PDO entry 0x6041:00, 16 bit, "Status Word"
+    PDO entry 0x6064:00, 32 bit, "Position Actual Value"
+    PDO entry 0x606c:00, 32 bit, "Velocity Actual Value"
+    PDO entry 0x60b9:00, 16 bit, "Touch probe Status"
+    PDO entry 0x60ba:00, 32 bit, "Touch Probe pos 1 pos value"
+    PDO entry 0x60fd:00, 32 bit, "Digital inputs"
+    PDO entry 0x6061:00,  8 bit, "Modes of Operation Display"
+
+SM 类型 0x1C00:
+  :00 = 4
+  :01 = 1  Mailbox Out
+  :02 = 2  Mailbox In
+  :03 = 3  Outputs (RxPDO)
+  :04 = 4  Inputs (TxPDO)
+
+
+========================================================================
+B. 当前 PDO 分配    ethercat upload
+========================================================================
+0x1C12 RxPDO assign
+  :00 = 0x01          分配了 1 个 RxPDO
+  :01 = 0x1702        "1st receive PDO Mapping"
+
+0x1C13 TxPDO assign
+  :00 = 0x01          分配了 1 个 TxPDO
+  :01 = 0x1B02        "1st Input Object to be mapped"
+
+
+========================================================================
+C. 标准映射对象（字典类型为 uint32，已解码）
+========================================================================
+映射字布局: bit31..16 = 索引, bit15..8 = 子索引, bit7..0 = 位宽。
+
+0x1600 "1st receive PDO Mapping"    访问 rwrwrw    :00 = 0x0A (10)
+  非零条目 3 个，共 64 bit / 8 byte。:04 到 :0A 为 0。
+  :01 = 0x60400010    0x6040:00  16 bit  Control Word
+  :02 = 0x607A0020    0x607A:00  32 bit  Target Position
+  :03 = 0x60B80010    0x60B8:00  16 bit  Touch probe function
+  :04 = 0x00000000    empty
+  :05 = 0x00000000    empty
+  :06 = 0x00000000    empty
+  :07 = 0x00000000    empty
+  :08 = 0x00000000    empty
+  :09 = 0x00000000    empty
+  :0A = 0x00000000    empty
+
+0x1A00 "csp/csv TxPDO"    访问 rwrwrw    :00 = 0x0A (10)
+  非零条目 7 个，共 176 bit / 22 byte。:08 到 :0A 为 0。
+  :01 = 0x60410010    0x6041:00  16 bit  Status Word
+  :02 = 0x60640020    0x6064:00  32 bit  Position Actual Value
+  :03 = 0x60B90010    0x60B9:00  16 bit  Touch probe Status
+  :04 = 0x60BA0020    0x60BA:00  32 bit  Touch Probe pos 1 pos value
+  :05 = 0x60BC0020    0x60BC:00  32 bit  Touch Probe pos 2 pos value
+  :06 = 0x603F0010    0x603F:00  16 bit  Error Code
+  :07 = 0x60FD0020    0x60FD:00  32 bit  Digital inputs
+  :08 = 0x00000000    empty
+  :09 = 0x00000000    empty
+  :0A = 0x00000000    empty
+
+这两组和 ethercat pdos 列出的 0x1600 / 0x1A00 不是同一份内容。
+pdos 里的 0x1600 还有 0x6060:00 (8 bit) 和 0x60FF:00 (32 bit)。
+pdos 里的 0x1A00 是 0x603F、0x6041、0x6064、0x606C、0x60B9、0x60BA、0x60FD、0x6061。
+
+
+========================================================================
+D. 其余映射对象的原始上传值
+========================================================================
+这些对象的子索引位宽是混用的 uint8 / uint16 / uint32，不是标准映射记录。
+下面每一行都是 ethercat upload 按字典类型读到的值。
+uint32 且符合映射字布局的，后面附了解码。
+
+---- 0x1701  :00 = 0x04 ----
+  :01  uint16   0x0000
+  :02  uint32   0x60400010    0x6040:00  16 bit  Control Word
+  :03  uint16   0x0020
+  :04  uint32   0x60B80010    0x60B8:00  16 bit  Touch probe function
+
+---- 0x1702  当前 RxPDO  :00 = 0x06 ----
+  :01  uint16   0x0000
+  :02  uint32   0x60400010    0x6040:00  16 bit  Control Word
+  :03  uint16   0x0020
+  :04  uint16   0x607A
+  :05  uint32   0x60B80010    0x60B8:00  16 bit  Touch probe function
+  :06  uint8    0x10
+
+---- 0x1703  :00 = 0x07 ----
+  :01  uint16   0x0000
+  :02  uint32   0x60400010    0x6040:00  16 bit  Control Word
+  :03  uint32   0x607A0020    0x607A:00  32 bit  Target Position
+  :04  uint16   0x0020
+  :05  uint16   0x60FF
+  :06  uint16   0x0010
+  :07  uint8    0xB8
+
+---- 0x1704  :00 = 0x09 ----
+  :01  uint16   0x0000
+  :02  uint32   0x60400010    0x6040:00  16 bit  Control Word
+  :03  uint32   0x607A0020    0x607A:00  32 bit  Target Position
+  :04  uint16   0x0020
+  :05  uint16   0x60FF
+  :06  uint16   0x0010
+  :07  uint16   0x60B8
+  :08  uint8    0x10
+  :09  76 bit   上传失败。字典类型 type 0000，76 bit，不是 IgH 可上传的数据类型。
+
+---- 0x1705  :00 = 0x09 ----
+  :01  uint16   0x0000
+  :02  uint32   0x60400010    0x6040:00  16 bit  Control Word
+  :03  uint32   0x607A0020    0x607A:00  32 bit  Target Position
+  :04  uint16   0x0020
+  :05  uint16   0x60FF
+  :06  uint16   0x0010
+  :07  uint16   0x60B8
+  :08  uint32   0x60E00010    0x60E0:00  16 bit  Positive torque limit value
+  :09  uint8    0x10
+
+---- 0x1B01  :00 = 0x09 ----
+  :01  uint16   0x0000
+  :02  uint16   0x0010
+  :03  uint32   0x60410010    0x6041:00  16 bit  Status Word
+  :04  uint16   0x0020
+  :05  uint32   0x60770010    0x6077:00  16 bit  Torque Actual Value
+  :06  uint16   0x0020
+  :07  uint32   0x60B90010    0x60B9:00  16 bit  Touch probe Status
+  :08  uint32   0x60BA0020    0x60BA:00  32 bit  Touch Probe pos 1 pos value
+  :09  uint32   0x60BC0020    0x60BC:00  32 bit  Touch Probe pos 2 pos value
+
+---- 0x1B02  当前 TxPDO  :00 = 0x09 ----
+  :01  uint16   0x0000
+  :02  uint16   0x0010
+  :03  uint32   0x60410010    0x6041:00  16 bit  Status Word
+  :04  uint16   0x0020
+  :05  uint32   0x60770010    0x6077:00  16 bit  Torque Actual Value
+  :06  uint16   0x0020
+  :07  uint32   0x60B90010    0x60B9:00  16 bit  Touch probe Status
+  :08  uint32   0x60BA0020    0x60BA:00  32 bit  Touch Probe pos 1 pos value
+  :09  uint32   0x60BC0020    0x60BC:00  32 bit  Touch Probe pos 2 pos value
+
+---- 0x1B03  :00 = 0x09 ----
+  字典把 :01 :02 :04 :05 标成 uint16，实际长度是 32 bit。
+  按 uint16 上传返回 "No buffer space available"，下面是改用 uint32 重读的结果。
+  :01  uint32   0x00000000
+  :02  uint32   0x00000010
+  :03  uint32   0x60410010    0x6041:00  16 bit  Status Word
+  :04  uint32   0x00000020
+  :05  uint32   0x00006064
+  :06  uint32   0x60770010    0x6077:00  16 bit  Torque Actual Value
+  :07  uint32   0x60B90010    0x60B9:00  16 bit  Touch probe Status
+  :08  uint32   0x60BA0020    0x60BA:00  32 bit  Touch Probe pos 1 pos value
+  :09  uint8    0x20
+
+---- 0x1B04  :00 = 0x0A ----
+  :01  uint16   0x0000
+  :02  uint16   0x0010
+  :03  uint32   0x60410010    0x6041:00  16 bit  Status Word
+  :04  uint16   0x0020
+  :05  uint16   0x6064
+  :06  uint32   0x60770010    0x6077:00  16 bit  Torque Actual Value
+  :07  uint32   0x60B90010    0x60B9:00  16 bit  Touch probe Status
+  :08  uint32   0x60BA0020    0x60BA:00  32 bit  Touch Probe pos 1 pos value
+  :09  uint32   0x60BC0020    0x60BC:00  32 bit  Touch Probe pos 2 pos value
+  :0A  uint8    0x20
+
+
+========================================================================
+E. 从站身份    ethercat slaves -v -p 0
+========================================================================
+=== Master 0, Slave 0 ===
+Device: Main
+State: PREOP
+Flag: +
+Identity:
+  Vendor Id:       0x00000766
+  Product code:    0x00000402
+  Revision number: 0x00000204
+  Serial number:   0x00000000
+DL information:
+  FMMU bit operation: no
+  Distributed clocks: yes, 64 bit
+  DC system time transmission delay: 0 ns
+Port  Type  Link  Loop    Signal  NextSlave  RxTime [ns]  Diff [ns]   NextDc [ns]
+   0  MII   up    open    yes             -   4136128946           0           0
+   1  MII   down  closed  no              -            -           -           -
+   2  N/A   down  closed  no              -            -           -           -
+   3  N/A   down  closed  no              -            -           -           -
+Mailboxes:
+  Bootstrap RX: 0x0000/0, TX: 0x0000/0
+  Standard  RX: 0x1000/128, TX: 0x1100/128
+  Supported protocols: CoE
+General:
+  Group: EtherCAT Driver
+  Image name:
+  Order number: LC10E_V1.04
+  Device name: LC10E_V1.04
+  CoE details:
+    Enable SDO: yes
+    Enable SDO Info: yes
+    Enable PDO Assign: yes
+    Enable PDO Configuration: yes
+    Enable Upload at startup: no
+    Enable SDO complete access: no
+  Flags:
+    Enable SafeOp: no
+    Enable notLRW: no
+  Current consumption: 0 mA
