@@ -2,6 +2,7 @@
 
 #include "cia402.h"
 #include "lc402_objects.h"
+#include "traj_planner.h"
 
 #include <QAbstractItemView>
 #include <QCheckBox>
@@ -11,6 +12,7 @@
 #include <QFontDatabase>
 #include <QFormLayout>
 #include <QGridLayout>
+#include <QFrame>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -18,6 +20,12 @@
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QScrollArea>
+#include <QTabBar>
+#include <QTabWidget>
+#include <QtGlobal>
+#include <QSizePolicy>
+#include <QFont>
 #include <QSpinBox>
 #include <QTableWidget>
 #include <QTimer>
@@ -145,11 +153,72 @@ int preferGroup(const QVector<LcMapGroup> &groups, uint16_t assigned)
 
 } // namespace
 
+
+#if defined(LC402_TOUCH_UI)
+namespace {
+constexpr int kTouchMinH = 52;
+constexpr int kTouchMinW = 88;
+constexpr int kTouchFontPx = 16;
+constexpr int kJogMinH = 64;
+
+void makeTouchButton(QPushButton *button, int minH = kTouchMinH, int minW = kTouchMinW)
+{
+    if (!button) {
+        return;
+    }
+    button->setMinimumHeight(minH);
+    button->setMinimumWidth(minW);
+    button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    QFont font = button->font();
+    font.setPixelSize(kTouchFontPx);
+    font.setBold(true);
+    button->setFont(font);
+    button->setStyleSheet(QStringLiteral(
+        "QPushButton { padding: 10px 14px; border-radius: 8px; }"
+        "QPushButton:pressed { background: #3a7bd5; color: white; }"
+        "QPushButton:checked { background: #2f6fed; color: white; }"
+        "QPushButton:disabled { color: #888; }"));
+}
+
+void makeTouchSpin(QSpinBox *box)
+{
+    if (!box) {
+        return;
+    }
+    box->setMinimumHeight(48);
+    box->setMinimumWidth(0);
+    box->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    QFont font = box->font();
+    font.setPixelSize(16);
+    box->setFont(font);
+}
+
+void makeTouchCombo(QComboBox *box)
+{
+    if (!box) {
+        return;
+    }
+    box->setMinimumHeight(48);
+    box->setMinimumWidth(0);
+    box->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    box->setMinimumContentsLength(8);
+    box->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    QFont font = box->font();
+    font.setPixelSize(16);
+    box->setFont(font);
+}
+} // namespace
+#endif
+
 MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
 {
+    /* 无宏时桌面并排：左总线、右伺服+规划页；触控宏打开后改为顶部分页、伺服按钮吸底。 */
     setWindowTitle(QStringLiteral("CiA402 伺服调试（IgH）"));
     m_cmd.mode = LC402_MODE_CSP;
     m_cmd.profile_velocity = 5000;
+    m_cmd.planner_vmax = 5000;
+    m_cmd.planner_amax = 20000;
+    m_cmd.planner_jmax = 200000;
     m_cmd.positive_torque_limit = 5000;
     m_cmd.negative_torque_limit = 5000;
     m_cmd.pp_change_immediately = 1;
@@ -233,6 +302,8 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     m_bus->setTextInteractionFlags(Qt::TextSelectableByMouse);
     m_words->setTextInteractionFlags(Qt::TextSelectableByMouse);
     m_motion->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_bus->setWordWrap(true);
+    m_words->setWordWrap(true);
     m_motion->setWordWrap(true);
     driveLayout->addWidget(m_bus);
     driveLayout->addWidget(m_words);
@@ -267,12 +338,15 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     driveLayout->addLayout(buttons);
 
     auto *motionForm = new QFormLayout();
+    motionForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    motionForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     m_mode = new QComboBox(driveBox);
-    m_mode->addItem(QStringLiteral("CSP 周期同步位置 (8)  0x6060=8"), LC402_MODE_CSP);
-    m_mode->addItem(QStringLiteral("CSV 周期同步速度 (9)  0x6060=9"), LC402_MODE_CSV);
-    m_mode->addItem(QStringLiteral("CST 周期同步转矩 (10)  0x6060=10"), LC402_MODE_CST);
-    m_mode->addItem(QStringLiteral("PP 轮廓位置 (1)  0x6060=1"), LC402_MODE_PP);
-    m_halt = new QPushButton(QStringLiteral("暂停 Halt（0x6040 bit8）"), driveBox);
+    m_mode->addItem(QStringLiteral("CSP 位置 (8)"), LC402_MODE_CSP);
+    m_mode->addItem(QStringLiteral("CSV 速度 (9)"), LC402_MODE_CSV);
+    m_mode->addItem(QStringLiteral("CST 转矩 (10)"), LC402_MODE_CST);
+    m_mode->addItem(QStringLiteral("PP 轮廓位置 (1)"), LC402_MODE_PP);
+    m_mode->setToolTip(QStringLiteral("0x6060 运行模式。CSP=8，CSV=9，CST=10，PP=1。"));
+    m_halt = new QPushButton(QStringLiteral("暂停 Halt"), driveBox);
     m_halt->setCheckable(true);
     m_halt->setToolTip(QStringLiteral("只在运行使能时写入控制字 bit8。松开状态再点一次取消。"));
     m_ppImmediate = new QCheckBox(QStringLiteral("新设定点期间置位 bit5"), driveBox);
@@ -330,7 +404,6 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
 
     m_confirm = new QPushButton(QStringLiteral("确认下发"), driveBox);
     m_confirm->setToolTip(QStringLiteral("把当前模式对应的参数写入指令。改输入框本身不会下发。"));
-    driveLayout->addWidget(m_confirm);
     m_applied = new QLabel(QStringLiteral("尚未下发参数。"), driveBox);
     m_applied->setWordWrap(true);
     driveLayout->addWidget(m_applied);
@@ -345,7 +418,6 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     actionRow->addWidget(m_stepNeg);
     actionRow->addWidget(m_stepPos);
     actionRow->addWidget(m_ppGo);
-    driveLayout->addLayout(actionRow);
     auto *jogRow = new QHBoxLayout();
     m_jogNeg = new QPushButton(QStringLiteral("按住点动 −"), driveBox);
     m_jogPos = new QPushButton(QStringLiteral("按住点动 +"), driveBox);
@@ -353,14 +425,30 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     m_jogPos->setToolTip(m_jogNeg->toolTip());
     jogRow->addWidget(m_jogNeg);
     jogRow->addWidget(m_jogPos);
+#if !defined(LC402_TOUCH_UI)
+    driveLayout->addWidget(m_confirm);
+    driveLayout->addLayout(actionRow);
     driveLayout->addLayout(jogRow);
+#endif
     m_detail = new QLabel(QStringLiteral("先扫描总线。使能前把联轴器脱开。进入运行使能后，位置模式会先保持实际位置。"), driveBox);
     m_detail->setWordWrap(true);
     driveLayout->addWidget(m_detail);
 
+#if defined(LC402_TOUCH_UI)
+    /* 确认/步进/点动从可滚动内容里拿出来，放到伺服页底部固定栏，避免竖屏被裁掉。 */
+    delete top;
+    root->setContentsMargins(6, 6, 6, 6);
+    root->setSpacing(6);
+#else
+    auto *driveTabs = new QTabWidget(central);
+    m_tabs = driveTabs;
+    driveTabs->addTab(driveBox, QStringLiteral("伺服控制"));
+    m_plannerTabIndex = driveTabs->addTab(buildPlannerPage(driveTabs), QStringLiteral("位置规划"));
+    connect(driveTabs, &QTabWidget::currentChanged, this, &MainWindow::plannerTabChanged);
     top->addWidget(configBox, 4);
-    top->addWidget(driveBox, 5);
+    top->addWidget(driveTabs, 5);
     root->addLayout(top, 1);
+#endif
 
     auto *logBox = new QGroupBox(central);
     auto *logLayout = new QVBoxLayout(logBox);
@@ -370,8 +458,128 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     m_logView->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     m_logView->setMinimumHeight(140);
     logLayout->addWidget(m_logView);
+#if defined(LC402_TOUCH_UI)
+    auto *tabs = new QTabWidget(central);
+    tabs->setDocumentMode(true);
+    tabs->tabBar()->setExpanding(true);
+    tabs->setStyleSheet(QStringLiteral(
+        "QTabBar::tab { min-height: 52px; min-width: 96px; padding: 8px 12px; font-size: 16px; font-weight: bold; }"
+        "QTabWidget::pane { border: 0px; }"));
+
+    auto *busScroll = new QScrollArea(tabs);
+    busScroll->setWidgetResizable(true);
+    busScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    busScroll->setFrameShape(QFrame::NoFrame);
+    busScroll->setSizeAdjustPolicy(QAbstractScrollArea::AdjustIgnored);
+    busScroll->setMinimumHeight(80);
+    busScroll->setWidget(configBox);
+    configBox->setMinimumWidth(0);
+
+    auto *footer = new QFrame(central);
+    footer->setObjectName(QStringLiteral("touchFooter"));
+    footer->setStyleSheet(QStringLiteral(
+        "QFrame#touchFooter { background: #e8e8e8; border-top: 1px solid #b0b0b0; }"));
+    footer->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
+    auto *footerLayout = new QVBoxLayout(footer);
+    footerLayout->setContentsMargins(6, 6, 6, 8);
+    footerLayout->setSpacing(6);
+    footerLayout->addWidget(m_confirm);
+    footerLayout->addLayout(actionRow);
+    footerLayout->addLayout(jogRow);
+
+    auto *drivePage = new QWidget(tabs);
+    auto *drivePageLayout = new QVBoxLayout(drivePage);
+    drivePageLayout->setContentsMargins(0, 0, 0, 0);
+    drivePageLayout->setSpacing(0);
+    auto *driveScroll = new QScrollArea(drivePage);
+    driveScroll->setWidgetResizable(true);
+    driveScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    driveScroll->setFrameShape(QFrame::NoFrame);
+    driveScroll->setSizeAdjustPolicy(QAbstractScrollArea::AdjustIgnored);
+    driveScroll->setMinimumHeight(80);
+    driveScroll->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    driveScroll->setWidget(driveBox);
+    driveBox->setMinimumWidth(0);
+    drivePageLayout->addWidget(driveScroll, 1);
+    drivePageLayout->addWidget(footer, 0);
+
+    auto *plannerScroll = new QScrollArea(tabs);
+    plannerScroll->setWidgetResizable(true);
+    plannerScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    plannerScroll->setFrameShape(QFrame::NoFrame);
+    plannerScroll->setSizeAdjustPolicy(QAbstractScrollArea::AdjustIgnored);
+    plannerScroll->setMinimumHeight(80);
+    plannerScroll->setWidget(buildPlannerPage(plannerScroll));
+
+    m_tabs = tabs;
+    tabs->addTab(busScroll, QStringLiteral("总线 / PDO"));
+    tabs->addTab(drivePage, QStringLiteral("伺服控制"));
+    m_plannerTabIndex = tabs->addTab(plannerScroll, QStringLiteral("位置规划"));
+    tabs->addTab(logBox, QStringLiteral("日志"));
+    connect(tabs, &QTabWidget::currentChanged, this, &MainWindow::plannerTabChanged);
+    root->addWidget(tabs, 1);
+#else
     root->addWidget(logBox);
+#endif
     setCentralWidget(central);
+#if defined(LC402_TOUCH_UI)
+    makeTouchButton(m_scanBtn);
+    makeTouchButton(m_start);
+    makeTouchButton(m_stop);
+    makeTouchButton(m_btnDisable);
+    makeTouchButton(m_btnShutdown);
+    makeTouchButton(m_btnSwitchOn);
+    makeTouchButton(m_btnEnable);
+    makeTouchButton(m_btnQuick);
+    makeTouchButton(m_btnFault);
+    makeTouchButton(m_halt, kTouchMinH, 88);
+    makeTouchButton(m_confirm, kTouchMinH, 88);
+    makeTouchButton(m_stepNeg);
+    makeTouchButton(m_stepPos);
+    makeTouchButton(m_ppGo, kTouchMinH, 88);
+    makeTouchButton(m_jogNeg, kJogMinH, 88);
+    makeTouchButton(m_jogPos, kJogMinH, 88);
+    makeTouchCombo(m_slave);
+    makeTouchCombo(m_rxPdo);
+    makeTouchCombo(m_txPdo);
+    makeTouchCombo(m_mode);
+    makeTouchSpin(m_periodUs);
+    makeTouchSpin(m_assign);
+    makeTouchSpin(m_shift);
+    makeTouchSpin(m_targetPos);
+    makeTouchSpin(m_profileVel);
+    makeTouchSpin(m_targetVel);
+    makeTouchSpin(m_targetTorque);
+    makeTouchSpin(m_limPos);
+    makeTouchSpin(m_limNeg);
+    makeTouchSpin(m_step);
+    m_state->setMinimumHeight(64);
+    m_state->setStyleSheet(QStringLiteral("background:#444;color:white;font-size:22px;border-radius:8px;padding:6px;"));
+    m_state->setWordWrap(true);
+    const QList<QLabel *> formLabels = {m_posLabel, m_profLabel, m_velLabel, m_trqLabel,
+                                       m_limPosLabel, m_limNegLabel, m_ppLabel, m_stepLabel};
+    for (QLabel *lab : formLabels) {
+        if (lab) {
+            lab->setWordWrap(true);
+        }
+    }
+    m_table->verticalHeader()->setDefaultSectionSize(36);
+    m_table->setMinimumHeight(160);
+    m_logView->setMinimumHeight(80);
+    m_logView->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    if (m_ppImmediate) {
+        m_ppImmediate->setMinimumHeight(40);
+        QFont f = m_ppImmediate->font();
+        f.setPixelSize(16);
+        m_ppImmediate->setFont(f);
+    }
+    if (m_dc) {
+        m_dc->setMinimumHeight(40);
+        QFont f = m_dc->font();
+        f.setPixelSize(16);
+        m_dc->setFont(f);
+    }
+#endif
 
     m_logPath = QCoreApplication::applicationDirPath() + QStringLiteral("/lc402.log");
     logBox->setTitle(QStringLiteral("日志  %1").arg(m_logPath));
@@ -381,8 +589,8 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     }
 
     connect(m_scanBtn, &QPushButton::clicked, this, &MainWindow::scanBus);
-    connect(&m_scan, &QProcess::finished, this, [this](int code, QProcess::ExitStatus) { scanFinished(code); });
-    connect(&m_rt, &QProcess::finished, this, [this](int code, QProcess::ExitStatus) {
+    connect(&m_scan, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this, [this](int code, QProcess::ExitStatus) { scanFinished(code); });
+    connect(&m_rt, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this, [this](int code, QProcess::ExitStatus) {
         const QString err = QString::fromUtf8(m_rt.readAllStandardError()).trimmed();
         if (!err.isEmpty()) {
             appendLog(QStringLiteral("RT"), err);
@@ -399,13 +607,13 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
         setCommConfigEnabled(m_scan.state() == QProcess::NotRunning);
         updateMachineButtons();
     });
-    connect(m_slave, &QComboBox::currentIndexChanged, this, [this](int) { slaveChanged(); });
-    connect(m_rxPdo, &QComboBox::currentIndexChanged, this, [this](int) { pdoSelectionChanged(true); });
-    connect(m_txPdo, &QComboBox::currentIndexChanged, this, [this](int) { pdoSelectionChanged(true); });
+    connect(m_slave, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { slaveChanged(); });
+    connect(m_rxPdo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { pdoSelectionChanged(true); });
+    connect(m_txPdo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { pdoSelectionChanged(true); });
     connect(m_start, &QPushButton::clicked, this, &MainWindow::startCycle);
     connect(m_stop, &QPushButton::clicked, this, &MainWindow::stopCycle);
     connect(m_confirm, &QPushButton::clicked, this, &MainWindow::confirmParams);
-    connect(m_mode, &QComboBox::currentIndexChanged, this, [this](int) {
+    connect(m_mode, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
         if (m_updating) {
             return;
         }
@@ -439,7 +647,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     });
     const QList<QSpinBox *> spins = {m_targetPos, m_profileVel, m_targetVel, m_targetTorque, m_limPos, m_limNeg, m_step};
     for (QSpinBox *spin : spins) {
-        connect(spin, &QSpinBox::valueChanged, this, [this](int) { refreshDirty(); });
+        connect(spin, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int) { refreshDirty(); });
     }
     connect(m_ppImmediate, &QCheckBox::toggled, this, [this](bool) {
         if (!m_updating) {
@@ -485,6 +693,7 @@ uint32_t MainWindow::monotonicMs() const
     return static_cast<uint32_t>(ts.tv_sec * 1000u + ts.tv_nsec / 1000000u);
 }
 
+/* 创建或接入 /lc402_igh_lc10e。magic 不匹配则清零，避免和旧布局混用。 */
 bool MainWindow::ensureShm()
 {
     if (m_shm) {
@@ -742,9 +951,16 @@ bool MainWindow::adoptCommand()
         m_modeDisplay = status.mode_display;
     }
     m_updating = true;
+    if (m_plannerPageActive) {
+        m_cmd.mode = LC402_MODE_CSP;
+        m_cmd.planner_enable = 1;
+    }
     const int modeIndex = m_mode->findData(m_cmd.mode);
     if (modeIndex >= 0) {
         m_mode->setCurrentIndex(modeIndex);
+    }
+    if (m_mode) {
+        m_mode->setEnabled(!m_plannerPageActive);
     }
     m_targetPos->setValue(m_cmd.target_position);
     m_profileVel->setValue(std::max(0, m_cmd.profile_velocity));
@@ -955,6 +1171,8 @@ void MainWindow::updateMachineButtons()
     enable(m_jogNeg, posMove || velMove);
     enable(m_jogPos, posMove || velMove);
     enable(m_ppGo, op && m_cmd.mode == LC402_MODE_PP && (map & LC402_MAP_POS_TARGET) != 0);
+    enable(m_plannerGo, op && m_cmd.mode == LC402_MODE_CSP && (map & LC402_MAP_POS_TARGET) != 0);
+    enable(m_plannerStop, on);
     enable(m_halt, op);
     if (!op && m_halt && m_halt->isChecked()) {
         m_updating = true;
@@ -1347,6 +1565,7 @@ void MainWindow::setJog(int direction)
     }
 }
 
+/* 把当前从站和 PDO 组写入 config，再拉起同目录的 lc402_rt。扫描结果来自从站，不读 ESI。 */
 void MainWindow::startCycle()
 {
     if (m_stopping || m_rt.state() != QProcess::NotRunning) {
@@ -1438,7 +1657,7 @@ void MainWindow::startCycle()
                   .arg(m_periodUs->value())
                   .arg(m_dc->isChecked() ? QStringLiteral("开") : QStringLiteral("关"))
                   .arg(m_assign->value(), 4, 16, QLatin1Char('0')));
-    m_rt.start(program, {});
+    m_rt.start(program, QStringList());
     if (!m_rt.waitForStarted(2000)) {
         appendLog(QStringLiteral("GUI"), QStringLiteral("周期进程启动失败：%1").arg(program));
         QMessageBox::warning(this, QStringLiteral("周期进程"), QStringLiteral("启动失败：%1").arg(program));
@@ -1469,6 +1688,7 @@ void MainWindow::stopCycle()
         m_cmd.goal_seq += 1;
         m_cmd.jog = 0;
         m_cmd.halt = 0;
+        m_cmd.planner_abort_seq += 1;
         publishCommand();
         __atomic_store_n(&m_shm->shutdown_request, 1u, __ATOMIC_RELEASE);
         appendLog(QStringLiteral("GUI"), alien
@@ -1570,16 +1790,22 @@ void MainWindow::poll()
     }
 
     int jog = 0;
-    if (m_jogNeg && m_jogNeg->isEnabled() && m_jogNeg->isDown()) {
-        jog = -1;
-    } else if (m_jogPos && m_jogPos->isEnabled() && m_jogPos->isDown()) {
-        jog = 1;
-    }
-    const uint16_t jogObject = m_cmd.mode == LC402_MODE_CSV ? 0x60FF : 0x607A;
-    if (jog != 0 && !motionAllowed(jogObject)) {
-        jog = 0;
+    if (!m_plannerPageActive) {
+        if (m_jogNeg && m_jogNeg->isEnabled() && m_jogNeg->isDown()) {
+            jog = -1;
+        } else if (m_jogPos && m_jogPos->isEnabled() && m_jogPos->isDown()) {
+            jog = 1;
+        }
+        const uint16_t jogObject = m_cmd.mode == LC402_MODE_CSV ? 0x60FF : 0x607A;
+        if (jog != 0 && !motionAllowed(jogObject)) {
+            jog = 0;
+        }
     }
     m_cmd.jog = static_cast<int8_t>(jog);
+    if (m_plannerPageActive) {
+        m_cmd.planner_enable = 1;
+        m_cmd.mode = LC402_MODE_CSP;
+    }
     publishCommand();
 
     lc402_status_t status;
@@ -1645,5 +1871,254 @@ void MainWindow::poll()
     if (status.detail[0] != '\0') {
         m_detail->setText(QString::fromUtf8(status.detail));
     }
+    updatePlannerFeedback(status);
     updateMachineButtons();
+}
+
+/* 位置规划页：锁定 CSP 的说明、限制输入和「下发并执行 / 停止并保持」。
+   限制 spin 的 valueChanged 只调用 writePlannerLimits()，不会加 planner_seq。 */
+QWidget *MainWindow::buildPlannerPage(QWidget *parent)
+{
+    auto *page = new QWidget(parent);
+    auto *root = new QVBoxLayout(page);
+    root->setContentsMargins(8, 8, 8, 8);
+    root->setSpacing(8);
+
+    m_plannerLock = new QLabel(QStringLiteral("本页已锁定为 CSP（模式 8）。限制当场写入，不会启动运动；只有按下「下发并执行」才开始规划。"), page);
+    m_plannerLock->setWordWrap(true);
+    m_plannerLock->setStyleSheet(QStringLiteral("background:#1b4f8a;color:white;padding:8px;border-radius:6px;font-weight:bold;"));
+    root->addWidget(m_plannerLock);
+
+    auto *form = new QFormLayout();
+    form->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    m_plannerTarget = new QSpinBox(page);
+    m_plannerVmax = new QSpinBox(page);
+    m_plannerAmax = new QSpinBox(page);
+    m_plannerJmax = new QSpinBox(page);
+    m_plannerTarget->setRange(-2000000000, 2000000000);
+    m_plannerTarget->setSuffix(QStringLiteral(" 计数"));
+    m_plannerVmax->setRange(0, 2000000000);
+    m_plannerVmax->setValue(m_cmd.planner_vmax > 0 ? m_cmd.planner_vmax : 5000);
+    m_plannerVmax->setSuffix(QStringLiteral(" 计数/秒"));
+    m_plannerAmax->setRange(0, 2000000000);
+    m_plannerAmax->setValue(m_cmd.planner_amax > 0 ? m_cmd.planner_amax : 20000);
+    m_plannerAmax->setSuffix(QStringLiteral(" 计数/秒²"));
+    m_plannerJmax->setRange(0, 2000000000);
+    m_plannerJmax->setValue(m_cmd.planner_jmax >= 0 ? m_cmd.planner_jmax : 200000);
+    m_plannerJmax->setSuffix(QStringLiteral(" 计数/秒³"));
+    m_plannerPref = new QComboBox(page);
+    m_plannerPref->addItem(QStringLiteral("自动（S→梯形→三角）"), TRAJ_PREF_AUTO);
+    m_plannerPref->addItem(QStringLiteral("仅 S 曲线"), TRAJ_PREF_SCURVE);
+    m_plannerPref->addItem(QStringLiteral("仅梯形/三角"), TRAJ_PREF_TRAP);
+    m_plannerVmax->setToolTip(QStringLiteral("最大速度。立即写入共享内存，并同步到 0x6081 / 轮廓速度。只对下一次下发生效。"));
+    m_plannerAmax->setToolTip(QStringLiteral("最大加速度。立即写入，只对下一次下发生效。"));
+    m_plannerJmax->setToolTip(QStringLiteral("最大加加速度（jerk）。为 0 时自动模式会回退到梯形。仅 S 曲线模式则为规划失败。"));
+    m_plannerTarget->setToolTip(QStringLiteral("终末位置。按下「下发并执行」后，电机从当前指令位置按限制运行到这里。"));
+    form->addRow(QStringLiteral("终末位置"), m_plannerTarget);
+    form->addRow(QStringLiteral("最大速度"), m_plannerVmax);
+    form->addRow(QStringLiteral("最大加速度"), m_plannerAmax);
+    form->addRow(QStringLiteral("最大加加速度"), m_plannerJmax);
+    form->addRow(QStringLiteral("曲线选择"), m_plannerPref);
+    root->addLayout(form);
+
+    m_plannerHint = new QLabel(QStringLiteral("请先在「伺服控制」页进入运行使能。改限制不会重规划正在进行的运动。S 曲线失败时，自动模式会回退到梯形，极短位移再退化成三角速度轮廓。"), page);
+    m_plannerHint->setWordWrap(true);
+    root->addWidget(m_plannerHint);
+
+    auto *btnRow = new QHBoxLayout();
+    m_plannerGo = new QPushButton(QStringLiteral("下发并执行"), page);
+    m_plannerStop = new QPushButton(QStringLiteral("停止并保持"), page);
+    btnRow->addWidget(m_plannerGo);
+    btnRow->addWidget(m_plannerStop);
+    root->addLayout(btnRow);
+
+    m_plannerState = new QLabel(QStringLiteral("伺服状态：周期未运行"), page);
+    m_plannerActual = new QLabel(QStringLiteral("实际位置：—"), page);
+    m_plannerCmd = new QLabel(QStringLiteral("指令位置：—"), page);
+    m_plannerVel = new QLabel(QStringLiteral("指令速度：—"), page);
+    m_plannerShape = new QLabel(QStringLiteral("轮廓形状：空闲"), page);
+    m_plannerReason = new QLabel(QStringLiteral("说明：尚未规划。"), page);
+    for (QLabel *lab : {m_plannerState, m_plannerActual, m_plannerCmd, m_plannerVel, m_plannerShape, m_plannerReason}) {
+        lab->setWordWrap(true);
+        root->addWidget(lab);
+    }
+    root->addStretch(1);
+
+#if defined(LC402_TOUCH_UI)
+    makeTouchSpin(m_plannerTarget);
+    makeTouchSpin(m_plannerVmax);
+    makeTouchSpin(m_plannerAmax);
+    makeTouchSpin(m_plannerJmax);
+    makeTouchCombo(m_plannerPref);
+    makeTouchButton(m_plannerGo, kTouchMinH, 88);
+    makeTouchButton(m_plannerStop, kTouchMinH, 88);
+    m_plannerLock->setMinimumHeight(56);
+#endif
+
+    connect(m_plannerGo, &QPushButton::clicked, this, &MainWindow::startPlannerMove);
+    connect(m_plannerStop, &QPushButton::clicked, this, &MainWindow::stopPlannerMove);
+    const QList<QSpinBox *> limits = {m_plannerVmax, m_plannerAmax, m_plannerJmax};
+    for (QSpinBox *spin : limits) {
+        connect(spin, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int) {
+            if (!m_updating) {
+                writePlannerLimits();
+            }
+        });
+    }
+    connect(m_plannerPref, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+        if (!m_updating) {
+            writePlannerLimits();
+        }
+    });
+    return page;
+}
+
+void MainWindow::plannerTabChanged(int index)
+{
+    setPlannerPageActive(m_plannerTabIndex >= 0 && index == m_plannerTabIndex);
+}
+
+/* 切入该页：禁用模式框、写成 CSP、planner_enable=1 并立刻下发限制。
+   切走：清掉 enable 和点动，周期进程会取消轮廓，改回伺服页的恒速/点动路径。 */
+void MainWindow::setPlannerPageActive(bool active)
+{
+    if (m_plannerPageActive == active) {
+        m_cmd.planner_enable = active ? 1 : 0;
+        if (active) {
+            writePlannerLimits();
+        } else {
+            publishCommand();
+        }
+        return;
+    }
+    m_plannerPageActive = active;
+    m_cmd.planner_enable = active ? 1 : 0;
+    m_cmd.jog = 0;
+    if (m_mode) {
+        m_mode->setEnabled(!active);
+    }
+    if (active) {
+        writePlannerLimits();
+        appendLog(QStringLiteral("GUI"),
+                  QStringLiteral("进入位置规划页，已锁定 CSP。限制已写入，等待下发终末位置。"));
+    } else {
+        publishCommand();
+        appendLog(QStringLiteral("GUI"), QStringLiteral("离开位置规划页，恢复伺服控制页的 CSP / 点动行为。"));
+    }
+}
+
+/* 把 vmax/amax/jmax/pref 写入 command，并同步 profile_velocity。不加 planner_seq。 */
+void MainWindow::writePlannerLimits()
+{
+    if (m_plannerVmax) {
+        m_cmd.planner_vmax = m_plannerVmax->value();
+    }
+    if (m_plannerAmax) {
+        m_cmd.planner_amax = m_plannerAmax->value();
+    }
+    if (m_plannerJmax) {
+        m_cmd.planner_jmax = m_plannerJmax->value();
+    }
+    if (m_plannerPref) {
+        m_cmd.planner_pref = static_cast<uint8_t>(m_plannerPref->currentData().toInt());
+    }
+    m_cmd.profile_velocity = m_cmd.planner_vmax;
+    if (m_profileVel && m_profileVel->value() != m_cmd.profile_velocity) {
+        m_updating = true;
+        m_profileVel->setValue(m_cmd.profile_velocity);
+        m_updating = false;
+    }
+    if (m_plannerPageActive) {
+        m_cmd.mode = LC402_MODE_CSP;
+        m_cmd.planner_enable = 1;
+        if (m_mode) {
+            const int idx = m_mode->findData(LC402_MODE_CSP);
+            if (idx >= 0 && m_mode->currentIndex() != idx) {
+                m_updating = true;
+                m_mode->setCurrentIndex(idx);
+                m_updating = false;
+                updateParamVisibility();
+                fillPdoTable();
+                updateHint();
+            }
+        }
+    }
+    publishCommand();
+    refreshDirty();
+}
+
+/* 「下发并执行」：先刷新限制，再把终末位置写入并递增 planner_seq。 */
+void MainWindow::startPlannerMove()
+{
+    if (!m_plannerPageActive) {
+        setPlannerPageActive(true);
+    }
+    writePlannerLimits();
+    if (m_cmd.mode != LC402_MODE_CSP || !motionAllowed(0x607A)) {
+        appendLog(QStringLiteral("GUI"),
+                  QStringLiteral("位置规划需要周期运行、运行使能、模式为 CSP，并且 PDO 映射了 0x607A。"));
+        return;
+    }
+    if (m_modeViaSdo && m_modeDisplay != 0 && m_modeDisplay != LC402_MODE_CSP) {
+        appendLog(QStringLiteral("GUI"),
+                  QStringLiteral("驱动尚未进入 CSP。若 0x6060 需在未使能时写入，请先在伺服控制页断开电压后再确认模式。"));
+        return;
+    }
+    if (m_plannerTarget) {
+        m_cmd.planner_target = m_plannerTarget->value();
+    }
+    m_cmd.jog = 0;
+    m_cmd.planner_seq += 1;
+    publishCommand();
+    appendLog(QStringLiteral("GUI"),
+              QStringLiteral("下发并执行：终末位置 %1，vmax=%2，amax=%3，jmax=%4，曲线 %5。")
+                  .arg(m_cmd.planner_target)
+                  .arg(m_cmd.planner_vmax)
+                  .arg(m_cmd.planner_amax)
+                  .arg(m_cmd.planner_jmax)
+                  .arg(m_plannerPref ? m_plannerPref->currentText() : QString()));
+}
+
+void MainWindow::stopPlannerMove()
+{
+    m_cmd.jog = 0;
+    m_cmd.planner_abort_seq += 1;
+    publishCommand();
+    appendLog(QStringLiteral("GUI"), QStringLiteral("请求停止位置规划并保持当前指令位置。"));
+}
+
+void MainWindow::updatePlannerFeedback(const lc402_status_t &status)
+{
+    if (!m_plannerState) {
+        return;
+    }
+    const auto state = static_cast<cia402_state_t>(status.cia_state);
+    const QString stateText = status.master_active
+        ? QString::fromUtf8(cia402_state_name(state))
+        : QStringLiteral("周期未运行");
+    m_plannerState->setText(QStringLiteral("伺服状态：%1    模式显示 %2")
+                                .arg(stateText)
+                                .arg(status.mode_display));
+    m_plannerActual->setText(QStringLiteral("实际位置：%1 计数").arg(status.actual_position));
+    m_plannerCmd->setText(QStringLiteral("指令位置：%1 计数    剩余 %2")
+                              .arg(status.target_position)
+                              .arg(status.planner_remaining));
+    m_plannerVel->setText(QStringLiteral("指令速度：%1 计数/秒").arg(status.planner_cmd_vel));
+    QString shape;
+    switch (status.planner_shape) {
+    case TRAJ_SHAPE_SCURVE: shape = QStringLiteral("S 曲线"); break;
+    case TRAJ_SHAPE_TRAP: shape = QStringLiteral("梯形"); break;
+    case TRAJ_SHAPE_TRI: shape = QStringLiteral("三角"); break;
+    case TRAJ_SHAPE_HOLD: shape = QStringLiteral("保持"); break;
+    case TRAJ_SHAPE_FAILED: shape = QStringLiteral("规划失败"); break;
+    default: shape = status.planner_active ? QStringLiteral("运行中") : QStringLiteral("空闲"); break;
+    }
+    if (status.planner_active) {
+        shape += QStringLiteral("（正在执行）");
+    }
+    m_plannerShape->setText(QStringLiteral("轮廓形状：%1").arg(shape));
+    const QString reason = QString::fromUtf8(status.planner_reason);
+    m_plannerReason->setText(reason.isEmpty() ? QStringLiteral("说明：尚未规划。")
+                                              : QStringLiteral("说明：%1").arg(reason));
 }

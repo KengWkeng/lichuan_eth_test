@@ -3,15 +3,17 @@
 
 #include <stdint.h>
 
-/* CiA 402 / IEC 61800-7-201 drive state machine.
-   Statusword bits 0,1,2,3,5,6 (mask 0x006F). Bit 4 is outside the state.
-   Bit 5 is don't-care for Not ready, Switch on disabled, Fault reaction
-   and Fault. Controlword: Shutdown 0x0006, Switch on 0x0007,
-   Enable operation 0x000F, Disable voltage 0x0000, Quick stop 0x0002,
-   Fault reset is a rising edge on bit 7. One transition per call.
-   Quick stop never issues an enable command.
-   elapsed_ms is real time since the previous call. Zero does not
-   advance the fault-reset timer. */
+/* CiA 402 / IEC 61800-7-201 驱动状态机，纯逻辑，不依赖 EtherCAT。
+   周期进程每拍调用一次 cia402_controlword()：只看当前状态字解码出的
+   状态和界面给出的目标，返回本拍要写进 0x6040 的控制字。一次调用只发
+   一条转移，驱动器自己走一步，下一拍再用新的 0x6041。
+   状态字取 bit 0,1,2,3,5,6（掩码 0x006F）。bit 4 不参与状态判断。
+   bit 5 在「未就绪」「未使能」「故障反应」「故障」里是无关位。
+   基础命令：断开电压 0x0000，快速停止 0x0002，Shutdown 0x0006，
+   Switch on 0x0007，Enable operation 0x000F。故障复位是 bit 7 的上升沿
+   （先输出 0x0080 约 10 ms，再输出 0x0000 约 10 ms）。
+   快速停止目标在尚未使能的状态里只发 0x0000，不会为了停机先发使能。
+   elapsed_ms 是距上一拍的真实时间；为 0 时不得推进故障复位定时器。 */
 
 #ifdef __cplusplus
 extern "C" {

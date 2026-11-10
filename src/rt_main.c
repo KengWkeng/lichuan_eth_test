@@ -1,8 +1,16 @@
+/* lc402_rt：EtherCAT 周期进程。默认入口跑实时循环；`lc402_rt --scan [站号]`
+   由界面拉起，从从站读取身份和 PDO 映射（不读 ESI），结果写入 shm->scan。
+   循环进程会 mlockall，并把自身设为 SCHED_FIFO 优先级 80。开发板上通常用
+   setcap cap_sys_nice,cap_ipc_lock+ep 授权；提权失败只记日志，循环仍继续。
+   CSP/CSV/CST 必须开分布时钟，否则不把 0x6060 写成这些模式，也不下发对应设定。
+   0x607A 有两条路径：伺服控制页用恒速 csp_approach；位置规划页在
+   planner_enable 且模式为 CSP 时改走 traj_planner，只有 planner_seq 边沿才规划。 */
 #include "bus_scan.h"
 #include "cia402.h"
 #include "lc402_ipc.h"
 #include "lc402_objects.h"
 #include "pdo_parse.h"
+#include "traj_planner.h"
 
 #include <errno.h>
 #include <sched.h>
@@ -260,6 +268,15 @@ typedef struct {
     int logged_timeout;
     int logged_nodc;
     int logged_overrun;
+    uint32_t overrun_count;
+    uint64_t overrun_worst_ns;
+    uint64_t overrun_log_ns;
+    traj_planner_t traj;
+    uint32_t seen_planner_seq;
+    uint32_t seen_planner_abort;
+    double traj_vel;
+    double traj_acc;
+    int planner_was_enable;
 } RtCtx;
 
 static int obj_off(RtCtx *rt, uint16_t index, int *bits)
@@ -637,6 +654,7 @@ static void send_disable(RtCtx *rt)
     }
 }
 
+/* 配置成功后打开实时调度；需要 CAP_SYS_NICE（或 root）。失败不退出。 */
 static int use_fifo(lc402_shm_t *shm, int on)
 {
     struct sched_param param;
@@ -654,6 +672,9 @@ static int use_fifo(lc402_shm_t *shm, int on)
             }
         }
         return -1;
+    }
+    if (on && shm) {
+        lc402_log_write(shm, LC402_LOG_INFO, LC402_LOG_RT, "已加上 SCHED_FIFO 80。");
     }
     return 0;
 }
@@ -702,8 +723,9 @@ static int32_t confirmed_speed(const lc402_command_t *cmd)
     return speed;
 }
 
-/* CSP consumes 0x607A every cycle. Step is the confirmed 0x6081 in counts/s.
-   Speed 0 holds the current command. */
+/* 伺服控制页的 CSP 路径：每周期按已确认的 0x6081（计数/秒）匀速靠近目标。
+   用周期内剩余纳秒累加，避免把速度截成整数步长后走不动。速度为 0 则保持当前指令。
+   位置规划页活动时不走这条路径。 */
 static int32_t csp_approach(RtCtx *rt, int32_t current, int32_t target, int32_t velocity)
 {
     uint32_t speed = command_speed(velocity);
@@ -998,6 +1020,9 @@ static void write_aux_objects(RtCtx *rt, const lc402_command_t *cmd, int mode)
     write_pdo(rt->pd, rt->off_vmax, rt->bits_vmax ? rt->bits_vmax : 32, 0, (int32_t)cap);
 }
 
+/* 一拍：先收帧再写设定，最后排队发送。刚进入运行使能时把 0x607A 锁在实际位置，
+   直到新的 target_seq 或 planner_seq。丢帧 200 ms 内沿用上一拍状态字和控制字，
+   超时则断开电压并取消规划。 */
 static void cyclic_once(RtCtx *rt, lc402_status_t *st, const lc402_command_t *cmd, uint32_t elapsed_ms, uint64_t now_ns)
 {
     ec_domain_state_t domain_state;
@@ -1010,7 +1035,7 @@ static void cyclic_once(RtCtx *rt, lc402_status_t *st, const lc402_command_t *cm
     int32_t actual = 0;
     int frame_ok;
     int bus_ok;
-    int jogging;
+    int jogging = 0;
     int state_changed = 0;
     int use_pos;
     int use_vel;
@@ -1018,7 +1043,8 @@ static void cyclic_once(RtCtx *rt, lc402_status_t *st, const lc402_command_t *cm
     int mode;
     int request_mode = 0;
     int armed_pp = 0;
-    int32_t jspeed;
+    int planner_on = 0;
+    int32_t jspeed = 0;
     int32_t velocity_out = 0;
     cia402_goal_t saved_goal;
 
@@ -1166,9 +1192,13 @@ static void cyclic_once(RtCtx *rt, lc402_status_t *st, const lc402_command_t *cm
             rt->hold_position = 1;
             rt->seen_target_seq = cmd->target_seq;
             rt->seen_pp_seq = cmd->pp_trigger_seq;
+            rt->seen_planner_seq = cmd->planner_seq;
             rt->pp_phase = 0;
             rt->pp_sent = 0;
             rt->fsm.pp_new_setpoint = 0;
+            rt->traj_vel = 0;
+            rt->traj_acc = 0;
+            traj_planner_cancel(&rt->traj, actual);
             lc402_log_write(rt->shm, LC402_LOG_INFO, LC402_LOG_RT,
                             "进入运行使能，目标位置先锁在实际位置 %d。再次确认后才跟踪 0x607A。", actual);
         }
@@ -1184,42 +1214,140 @@ static void cyclic_once(RtCtx *rt, lc402_status_t *st, const lc402_command_t *cm
         rt->stall_ms += elapsed_ms;
     }
 
-    if (cmd->target_seq != rt->seen_target_seq) {
-        rt->seen_target_seq = cmd->target_seq;
-        rt->hold_position = 0;
-        rt->csp_acc = 0;
-        if (mode != LC402_MODE_CSP) {
-            rt->held_position = cmd->target_position;
-        }
-        if (mode == LC402_MODE_PP && state == CIA402_OPERATION_ENABLED && bus_ok && use_pos) {
-            rt->held_position = cmd->target_position;
-            arm_pp(rt, statusword);
-            armed_pp = 1;
+    /* 规划器路径仅在规划页活动且当前有效模式为 CSP 时启用。
+       限制字段可随时更新，但只有 planner_seq 变化才调用 plan()；
+       起点是当前指令位置和规划器速度/加速度，因此中途重规划不会跳变。
+       离开该页、halt、失能或总线失效会取消轮廓并保持。 */
+    planner_on = cmd->planner_enable && mode == LC402_MODE_CSP;
+    if (cmd->planner_abort_seq != rt->seen_planner_abort) {
+        rt->seen_planner_abort = cmd->planner_abort_seq;
+        if (rt->traj.running) {
+            traj_planner_cancel(&rt->traj, rt->held_position);
+            rt->traj_vel = 0.0;
+            rt->traj_acc = 0.0;
             lc402_log_write(rt->shm, LC402_LOG_INFO, LC402_LOG_RT,
-                            "PP 新设定点，0x607A=%d，0x6081=%d，控制字 bit4。",
-                            cmd->target_position, cmd->profile_velocity);
+                            "位置规划已停止，保持指令位置 %d。", rt->held_position);
         }
     }
-    jogging = (cmd->jog == 1 || cmd->jog == -1);
-    jspeed = jogging ? confirmed_speed(cmd) : 0;
-    if (jogging && jspeed > 0 && state == CIA402_OPERATION_ENABLED && bus_ok
-        && mode == LC402_MODE_CSP && use_pos) {
-        int32_t aim = cmd->jog > 0 ? 2147483647 : (-2147483647 - 1);
-        rt->hold_position = 0;
-        rt->held_position = csp_approach(rt, rt->held_position, aim, jspeed);
-        rt->jog_was = 1;
-    } else {
+    if (rt->planner_was_enable && !planner_on) {
+        if (rt->traj.running) {
+            traj_planner_cancel(&rt->traj, rt->held_position);
+        } else {
+            traj_planner_cancel(&rt->traj, rt->held_position);
+        }
+        rt->traj_vel = 0.0;
+        rt->traj_acc = 0.0;
+        rt->hold_position = 1;
+        rt->csp_acc = 0;
+        lc402_log_write(rt->shm, LC402_LOG_INFO, LC402_LOG_RT,
+                        "离开位置规划页，0x607A 先保持当前位置。");
+    }
+    rt->planner_was_enable = planner_on;
+    if (rt->traj.running && (state != CIA402_OPERATION_ENABLED || !bus_ok || cmd->halt)) {
+        int32_t hold = (!bus_ok || state != CIA402_OPERATION_ENABLED) ? actual : rt->held_position;
+        traj_planner_cancel(&rt->traj, hold);
+        rt->held_position = hold;
+        rt->traj_vel = 0.0;
+        rt->traj_acc = 0.0;
+        if (!bus_ok || state != CIA402_OPERATION_ENABLED) {
+            rt->hold_position = 1;
+        }
+        lc402_log_write(rt->shm, LC402_LOG_INFO, LC402_LOG_RT,
+                        "位置规划已取消，保持位置 %d。", hold);
+    }
+
+    if (planner_on) {
+        if (cmd->target_seq != rt->seen_target_seq) {
+            rt->seen_target_seq = cmd->target_seq;
+        }
         if (rt->jog_was) {
             rt->jog_was = 0;
-            rt->hold_position = 1;
-            rt->held_position = actual;
             rt->csp_acc = 0;
         }
-        if (rt->hold_position) {
-            rt->held_position = actual;
+        if (cmd->planner_seq != rt->seen_planner_seq) {
+            rt->seen_planner_seq = cmd->planner_seq;
+            if (state == CIA402_OPERATION_ENABLED && bus_ok && use_pos && !cmd->halt) {
+                double dt = (double)rt->period_ns / 1000000000.0;
+                int planned = traj_planner_plan(&rt->traj, (double)rt->held_position, rt->traj_vel,
+                                                rt->traj_acc, cmd->planner_target,
+                                                (double)cmd->planner_vmax, (double)cmd->planner_amax,
+                                                (double)cmd->planner_jmax, dt, (int)cmd->planner_pref);
+                if (!planned || rt->traj.shape == TRAJ_SHAPE_FAILED) {
+                    rt->traj_vel = 0.0;
+                    rt->traj_acc = 0.0;
+                    lc402_log_write(rt->shm, LC402_LOG_WARN, LC402_LOG_RT,
+                                    "位置规划失败：%s。保持 %d。", rt->traj.reason, rt->held_position);
+                } else if (rt->traj.shape == TRAJ_SHAPE_HOLD) {
+                    rt->traj_vel = 0.0;
+                    rt->traj_acc = 0.0;
+                    lc402_log_write(rt->shm, LC402_LOG_INFO, LC402_LOG_RT, "位置规划：%s。", rt->traj.reason);
+                } else {
+                    rt->hold_position = 0;
+                    lc402_log_write(rt->shm, LC402_LOG_INFO, LC402_LOG_RT,
+                                    "位置规划开始，目标 %d，轮廓 %d，vmax=%d amax=%d jmax=%d。%s",
+                                    cmd->planner_target, rt->traj.shape, cmd->planner_vmax,
+                                    cmd->planner_amax, cmd->planner_jmax, rt->traj.reason);
+                }
+            } else {
+                lc402_log_write(rt->shm, LC402_LOG_WARN, LC402_LOG_RT,
+                                "位置规划未执行：需要运行使能、CSP，并且过程数据正常。");
+            }
+        }
+        if (rt->traj.running && state == CIA402_OPERATION_ENABLED && bus_ok && use_pos && !cmd->halt) {
+            int32_t pos;
+            double vel = 0.0;
+            double acc = 0.0;
+            if (traj_planner_sample(&rt->traj, &pos, &vel, &acc)) {
+                rt->held_position = pos;
+                rt->traj_vel = vel;
+                rt->traj_acc = acc;
+            } else {
+                rt->held_position = rt->traj.target;
+                rt->traj_vel = 0.0;
+                rt->traj_acc = 0.0;
+            }
+        } else if (!rt->traj.running) {
+            rt->traj_vel = 0.0;
+            rt->traj_acc = 0.0;
+        }
+    } else {
+        if (cmd->target_seq != rt->seen_target_seq) {
+            rt->seen_target_seq = cmd->target_seq;
+            rt->hold_position = 0;
             rt->csp_acc = 0;
-        } else if (mode == LC402_MODE_CSP && state == CIA402_OPERATION_ENABLED && bus_ok && use_pos) {
-            rt->held_position = csp_approach(rt, rt->held_position, cmd->target_position, cmd->profile_velocity);
+            if (mode != LC402_MODE_CSP) {
+                rt->held_position = cmd->target_position;
+            }
+            if (mode == LC402_MODE_PP && state == CIA402_OPERATION_ENABLED && bus_ok && use_pos) {
+                rt->held_position = cmd->target_position;
+                arm_pp(rt, statusword);
+                armed_pp = 1;
+                lc402_log_write(rt->shm, LC402_LOG_INFO, LC402_LOG_RT,
+                                "PP 新设定点，0x607A=%d，0x6081=%d，控制字 bit4。",
+                                cmd->target_position, cmd->profile_velocity);
+            }
+        }
+        jogging = (cmd->jog == 1 || cmd->jog == -1);
+        jspeed = jogging ? confirmed_speed(cmd) : 0;
+        if (jogging && jspeed > 0 && state == CIA402_OPERATION_ENABLED && bus_ok
+            && mode == LC402_MODE_CSP && use_pos) {
+            int32_t aim = cmd->jog > 0 ? 2147483647 : (-2147483647 - 1);
+            rt->hold_position = 0;
+            rt->held_position = csp_approach(rt, rt->held_position, aim, jspeed);
+            rt->jog_was = 1;
+        } else {
+            if (rt->jog_was) {
+                rt->jog_was = 0;
+                rt->hold_position = 1;
+                rt->held_position = actual;
+                rt->csp_acc = 0;
+            }
+            if (rt->hold_position) {
+                rt->held_position = actual;
+                rt->csp_acc = 0;
+            } else if (mode == LC402_MODE_CSP && state == CIA402_OPERATION_ENABLED && bus_ok && use_pos) {
+                rt->held_position = csp_approach(rt, rt->held_position, cmd->target_position, cmd->profile_velocity);
+            }
         }
     }
 
@@ -1351,6 +1479,19 @@ static void cyclic_once(RtCtx *rt, lc402_status_t *st, const lc402_command_t *cm
     st->actual_velocity = rt->off_av >= 0 ? read_pdo(rt->pd, rt->off_av, rt->bits_av ? rt->bits_av : 32, 1) : 0;
     st->target_position = rt->held_position;
     st->target_velocity = velocity_out;
+    if (planner_on) {
+        st->planner_active = rt->traj.running ? 1 : 0;
+        st->planner_shape = (uint8_t)rt->traj.shape;
+        st->planner_cmd_vel = (int32_t)(rt->traj_vel >= 0.0 ? rt->traj_vel + 0.5 : rt->traj_vel - 0.5);
+        st->planner_remaining = rt->traj.target - rt->held_position;
+        snprintf(st->planner_reason, sizeof st->planner_reason, "%s", rt->traj.reason);
+    } else {
+        st->planner_active = 0;
+        st->planner_shape = TRAJ_SHAPE_IDLE;
+        st->planner_cmd_vel = 0;
+        st->planner_remaining = 0;
+        st->planner_reason[0] = '\0';
+    }
     st->actual_torque = rt->off_tq >= 0 ? (int16_t)read_pdo(rt->pd, rt->off_tq, rt->bits_tq ? rt->bits_tq : 16, 1) : 0;
     st->target_torque = use_trq ? cmd->target_torque : 0;
     if (rt->off_md >= 0) {
@@ -1423,6 +1564,14 @@ static void cyclic_once(RtCtx *rt, lc402_status_t *st, const lc402_command_t *cm
                 snprintf(st->detail, sizeof st->detail, "CSV 点动，0x60FF = %d。松开后回到已确认的目标速度。", (int)cmd->jog * jspeed);
             } else if (cmd->mode == LC402_MODE_CSP && !use_pos) {
                 set_detail(st, "运行使能。当前 PDO 没有 0x607A，CSP 位置不会下发。");
+            } else if (cmd->planner_enable && cmd->mode == LC402_MODE_CSP) {
+                if (rt->traj.running) {
+                    set_detail(st, "运行使能。位置规划正在按轮廓下发 0x607A。");
+                } else if (rt->traj.shape == TRAJ_SHAPE_FAILED) {
+                    set_detail(st, "运行使能。位置规划失败，已保持指令位置。");
+                } else {
+                    set_detail(st, "运行使能。位置规划页已锁定 CSP，等待下发终末位置。");
+                }
             } else if (cmd->mode == LC402_MODE_CSP && rt->hold_position) {
                 set_detail(st, "运行使能。CSP 先保持实际位置。确认目标位置后，按 0x6081 插补 0x607A。");
             } else if (cmd->mode == LC402_MODE_CSP) {
@@ -1475,12 +1624,14 @@ static int run_master(void)
     }
     memset(&rt, 0, sizeof rt);
     rt.shm = shm;
+    traj_planner_init(&rt.traj);
     memset(&status, 0, sizeof status);
     memset(&cmd, 0, sizeof cmd);
     set_detail(&status, "等待界面写入从站和 PDO 配置。");
     publish(shm, &status);
     lc402_log_write(shm, LC402_LOG_INFO, LC402_LOG_RT, "周期进程启动，等待 PDO 配置。");
 
+    /* 锁页需要 CAP_IPC_LOCK。与 SCHED_FIFO 一样，失败只告警。 */
     if (mlockall(MCL_CURRENT | MCL_FUTURE) != 0) {
         fprintf(stderr, "mlockall: %s\n", strerror(errno));
         lc402_log_write(shm, LC402_LOG_WARN, LC402_LOG_RT, "mlockall 失败：%s。", strerror(errno));
@@ -1545,16 +1696,32 @@ static int run_master(void)
         clock_gettime(CLOCK_MONOTONIC, &now);
         if (timespec_before(&wakeup, &now)) {
             uint64_t late_ns = timespec_ns(&now) - timespec_ns(&wakeup);
-            if (!rt.logged_overrun) {
-                rt.logged_overrun = 1;
-                lc402_log_write(shm, LC402_LOG_WARN, LC402_LOG_RT,
-                                "周期落后 %u µs，空出一拍再对齐，避免占满 CPU。",
-                                (unsigned)(late_ns / 1000u));
+            uint32_t skipped = 0;
+            /* 周期一旦落后，对齐到最近的未来拍，而不是再睡整整一个周期。
+               否则过程数据会中断过久，触发 200 ms 断开电压的失效保护。 */
+            while (timespec_before(&wakeup, &now) && skipped < 10000u) {
+                wakeup = timespec_add_ns(wakeup, rt.period_ns);
+                skipped++;
             }
-            /* Sleep one full period from now. Waking immediately would spin at SCHED_FIFO. */
-            wakeup = timespec_add_ns(now, rt.period_ns);
-        } else {
-            rt.logged_overrun = 0;
+            if (skipped >= 10000u) {
+                wakeup = timespec_add_ns(now, rt.period_ns);
+            }
+            rt.overrun_count += skipped ? skipped : 1u;
+            if (late_ns > rt.overrun_worst_ns) {
+                rt.overrun_worst_ns = late_ns;
+            }
+            {
+                uint64_t stamp = timespec_ns(&now);
+                if (rt.overrun_log_ns == 0 || stamp - rt.overrun_log_ns >= 2000000000ull) {
+                    lc402_log_write(shm, LC402_LOG_WARN, LC402_LOG_RT,
+                                    "周期落后 %u µs，已对齐到下一拍（累计 %u 次，最大 %u µs）。",
+                                    (unsigned)(late_ns / 1000u), rt.overrun_count,
+                                    (unsigned)(rt.overrun_worst_ns / 1000u));
+                    rt.overrun_log_ns = stamp;
+                    rt.overrun_count = 0;
+                    rt.overrun_worst_ns = 0;
+                }
+            }
         }
         if (wait_until(&wakeup, shm)) {
             break;
@@ -1601,6 +1768,7 @@ static int run_master(void)
     return 0;
 }
 
+/* --scan 只占用主站做一次邮箱扫描然后退出；默认入口才是周期循环。 */
 int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "--scan") == 0) {

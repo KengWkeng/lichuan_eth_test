@@ -15,6 +15,7 @@ class QLabel;
 class QPlainTextEdit;
 class QPushButton;
 class QSpinBox;
+class QTabWidget;
 class QTableWidget;
 class QTimer;
 class QWidget;
@@ -42,6 +43,11 @@ struct LcSlave {
     QString name;
 };
 
+/* 界面进程。通过 POSIX 共享内存与 lc402_rt 通信，用 QProcess 启动/停止周期进程
+   或 `lc402_rt --scan`。LC402_TOUCH_UI 下为 800×1280 竖屏分页：总线 / 伺服控制 /
+   位置规划 / 日志；伺服页按钮吸在页脚，避免被挤出可见区。
+   进入「位置规划」即锁定 CSP，限制当场写入；只有「下发并执行」才递增 planner_seq。
+   离开该页清除 planner_enable，周期进程会取消轮廓并改回恒速靠近。 */
 class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
@@ -64,6 +70,13 @@ private:
     void triggerProfile();
     void stepPosition(int direction);
     void setJog(int direction);
+    QWidget *buildPlannerPage(QWidget *parent);
+    void plannerTabChanged(int index);
+    void setPlannerPageActive(bool active);
+    void writePlannerLimits();
+    void startPlannerMove();
+    void stopPlannerMove();
+    void updatePlannerFeedback(const lc402_status_t &status);
 
     uint32_t monotonicMs() const;
     uint32_t effectiveMap() const;
@@ -162,6 +175,24 @@ private:
     QPushButton *m_btnQuick = nullptr;
     QPushButton *m_btnFault = nullptr;
     QPlainTextEdit *m_logView = nullptr;
+    QTabWidget *m_tabs = nullptr;
+    int m_plannerTabIndex = -1;
+    bool m_plannerPageActive = false;
+    QLabel *m_plannerLock = nullptr;
+    QLabel *m_plannerHint = nullptr;
+    QComboBox *m_plannerPref = nullptr;
+    QSpinBox *m_plannerTarget = nullptr;
+    QSpinBox *m_plannerVmax = nullptr;
+    QSpinBox *m_plannerAmax = nullptr;
+    QSpinBox *m_plannerJmax = nullptr;
+    QPushButton *m_plannerGo = nullptr;
+    QPushButton *m_plannerStop = nullptr;
+    QLabel *m_plannerState = nullptr;
+    QLabel *m_plannerActual = nullptr;
+    QLabel *m_plannerCmd = nullptr;
+    QLabel *m_plannerVel = nullptr;
+    QLabel *m_plannerShape = nullptr;
+    QLabel *m_plannerReason = nullptr;
 };
 
 #endif

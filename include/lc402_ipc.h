@@ -8,9 +8,17 @@
 #include <string.h>
 #include <unistd.h>
 
+/* 双进程框架：lc402_gui 写配置和指令，lc402_rt 跑 EtherCAT 周期并回写状态。
+   双方映射同一块 POSIX 共享内存，段名为 LC402_SHM_NAME（即 /dev/shm/lc402_igh_lc10e）。
+   顶层 magic 必须等于 LC402_SHM_MAGIC，否则任一方会整段清零后重写。
+   加入 CSP 位置规划的指令/状态字段后，magic 从 0x3143324C 改为 0x3443324C，
+   旧界面与新周期进程（或反过来）不能混用，必须两边一起重启。
+
+   子结构 config / command / status / scan 各自用开头的 seq 做序号锁，读多写一，
+   不用互斥锁。约定写者：界面写 config、command、shutdown_request；周期进程写
+   status、scan、log、rt_pid。日志环是单写者（周期进程及其 --scan 子进程）。 */
 #define LC402_SHM_NAME "/lc402_igh_lc10e"
-/* Layout changed when rt_pid was added next to the shutdown flag. */
-#define LC402_SHM_MAGIC 0x3343324Cu
+#define LC402_SHM_MAGIC 0x3443324Cu /* 'LC24' little-endian: 布局含规划器字段 */
 #define LC402_MAX_ENTRIES 24
 #define LC402_MAX_SLAVES 32
 #define LC402_MAX_GROUPS 24
@@ -77,6 +85,7 @@ typedef struct {
     lc402_pdo_group_t tx[LC402_MAX_GROUPS];
 } lc402_scan_t;
 
+/* 界面在「启动周期」时写入，周期进程在 config.seq 变化且 magic 匹配时重新配置主站。 */
 typedef struct {
     uint32_t seq;
     uint32_t magic;
@@ -118,7 +127,18 @@ typedef struct {
     uint8_t halt;
     uint8_t pp_change_immediately;
     int8_t jog; /* -1, 0, +1 while a jog button is held. */
+    /* 规划页合约：进入「位置规划」时 planner_enable=1 并立刻把限制写入；
+       只有「下发并执行」才把 planner_seq 加一，周期进程见到边沿才规划。
+       改 vmax/amax/jmax/pref 不会重规划正在跑的那一段。离开该页时清掉 enable。 */
+    uint8_t planner_enable; /* 1：位置规划页处于活动状态，周期走规划器路径 */
+    uint8_t planner_pref; /* 0 自动（S→梯形→三角），1 仅 S 曲线，2 仅梯形/三角 */
     uint8_t reserved;
+    uint32_t planner_seq; /* 仅在下发运动时递增 */
+    uint32_t planner_abort_seq; /* 递增则取消当前轮廓并保持指令位置 */
+    int32_t planner_target; /* 终末位置，计数 */
+    int32_t planner_vmax; /* 计数/秒，同时同步到 profile_velocity / 0x6081 */
+    int32_t planner_amax; /* 计数/秒² */
+    int32_t planner_jmax; /* 计数/秒³ */
 } lc402_command_t;
 
 typedef struct {
@@ -147,7 +167,12 @@ typedef struct {
     uint8_t master_active;
     uint8_t timed_out;
     uint8_t mode_via_sdo; /* 1 when 0x6060 is not mapped and 0x6061 is read by SDO. */
-    uint8_t reserved[2];
+    /* 仅在规划页活动且模式为 CSP 时填充；离开该页后 shape 回到 IDLE。 */
+    uint8_t planner_active; /* 轮廓仍在采样 */
+    uint8_t planner_shape; /* TRAJ_SHAPE_*：S / 梯形 / 三角 / 保持 / 失败 */
+    int32_t planner_cmd_vel; /* 规划器本拍指令速度，计数/秒 */
+    int32_t planner_remaining; /* 终末位置减当前指令位置 */
+    char planner_reason[80];
     char detail[160];
 } lc402_status_t;
 
@@ -166,15 +191,16 @@ typedef struct {
 
 typedef struct {
     uint32_t magic;
-    uint32_t shutdown_request;
-    uint32_t rt_pid; /* cyclic lc402_rt only; 0 when that process has left */
-    lc402_config_t config;
-    lc402_command_t command;
-    lc402_status_t status;
-    lc402_scan_t scan;
-    lc402_log_t log;
+    uint32_t shutdown_request; /* 界面原子写，周期进程原子读；不走序号锁 */
+    uint32_t rt_pid; /* 仅周期进程占用；退出时清 0。扫描进程不写这个字段 */
+    lc402_config_t config;   /* 界面写，周期读 */
+    lc402_command_t command; /* 界面写，周期读 */
+    lc402_status_t status;   /* 周期写，界面读 */
+    lc402_scan_t scan;       /* --scan 写，界面读 */
+    lc402_log_t log;         /* 周期 / 扫描写，界面读 */
 } lc402_shm_t;
 
+/* 序号锁写：先把 seq 写成奇数（正在写），拷贝序号之后的负载，再写成偶数（稳定）。 */
 static inline void lc402_seq_store(void *dst, const void *src, uint32_t bytes)
 {
     uint32_t seq = __atomic_load_n((uint32_t *)dst, __ATOMIC_RELAXED);
@@ -185,6 +211,8 @@ static inline void lc402_seq_store(void *dst, const void *src, uint32_t bytes)
     __atomic_store_n((uint32_t *)dst, seq + 2u, __ATOMIC_RELEASE);
 }
 
+/* 序号锁读：最多试 8 次。seq 为奇数或前后两次不一致则重试；成功要求两次都是同一偶数。
+   全部撞上写者时返回 0。界面跳过这一拍显示；周期进程读指令失败则沿用上一拍成功的副本。 */
 static inline int lc402_seq_load(const void *src, void *out, uint32_t bytes)
 {
     int attempt;

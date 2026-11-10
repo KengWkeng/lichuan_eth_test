@@ -95,6 +95,7 @@ void cia402_request_fault_reset(cia402_fsm_t *fsm)
     fsm->fault_reset_left_ms = 10;
 }
 
+/* 按当前状态和目标给出本拍控制字。一次调用只发一条转移；故障复位脉冲优先。 */
 uint16_t cia402_controlword(cia402_fsm_t *fsm, cia402_state_t state, uint32_t elapsed_ms)
 {
     uint16_t word;

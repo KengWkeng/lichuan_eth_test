@@ -3,9 +3,9 @@
 
 #include <stdint.h>
 
-/* CiA 402 objects this program can show or write.
-   A setpoint is sent only when the selected mode uses it and the active PDO
-   group actually maps it. 0x6081 is a mailbox object, not a PDO. */
+/* 本程序会显示或下发的 CiA 402 对象。
+   某个设定值只有在当前模式用得上、并且活动 PDO 组确实映射了它时才会写入。
+   0x6081 轮廓速度走邮箱 SDO，不进 PDO。CSP/CSV/CST 的设定在主站里生成，需要 DC。 */
 
 #define LC402_MAP_CONTROLWORD (1u << 0)  /* 0x6040 Rx */
 #define LC402_MAP_STATUSWORD  (1u << 1)  /* 0x6041 Tx */
