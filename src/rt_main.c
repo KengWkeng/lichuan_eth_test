@@ -1,10 +1,42 @@
-/* lc402_rt：EtherCAT 周期进程。默认入口跑实时循环；`lc402_rt --scan [站号]`
-   由界面拉起，从从站读取身份和 PDO 映射（不读 ESI），结果写入 shm->scan。
-   循环进程会 mlockall，并把自身设为 SCHED_FIFO 优先级 80。开发板上通常用
-   setcap cap_sys_nice,cap_ipc_lock+ep 授权；提权失败只记日志，循环仍继续。
-   CSP/CSV/CST 必须开分布时钟，否则不把 0x6060 写成这些模式，也不下发对应设定。
-   0x607A 有两条路径：伺服控制页用恒速 csp_approach；位置规划页在
-   planner_enable 且模式为 CSP 时改走 traj_planner，只有 planner_seq 边沿才规划。 */
+/* lc402_rt：EtherCAT 周期进程，与 lc402_gui 经 POSIX 共享内存协作。
+   界面写 config、command、shutdown_request；本进程写 status、scan、log、
+   rt_pid。段名是 LC402_SHM_NAME（/dev/shm/lc402_igh_lc10e），顶层 magic 必须
+   等于 LC402_SHM_MAGIC（0x3443324C，'LC24'）。magic 不匹配时任一方会整段清零
+   后重写，因此带规划器字段的新布局不能与旧界面混用。子结构用 seq 序号锁，
+   不用互斥：本进程读 command 失败则沿用上一拍成功的副本，写 status 走
+   lc402_seq_store() / publish()。
+
+   入口：main() 见到 `lc402_rt --scan [站号]` 只 open_shm()，再调用
+   lc402_scan_bus() 用邮箱读身份和 PDO 映射（不读 ESI，结果写入 shm->scan），
+   不占用 rt_pid，扫完即退出。默认入口走 run_master()，初始化顺序是：
+   install_signals() → open_shm() → claim_rt() 独占主站 → traj_planner_init()
+   → mlockall（需 CAP_IPC_LOCK，失败只告警）→ 等待界面写入 config →
+   configure() 成功后再 use_fifo() 设 SCHED_FIFO 80（需 CAP_SYS_NICE，失败
+   只告警，循环仍继续）。开发板上通常用 setcap cap_sys_nice,cap_ipc_lock+ep
+   授权。
+
+   configure() 里的 IgH 调用顺序：ecrt_request_master(0) → 创建域 → 按站号
+   配置从站 → PREOP 写入 PDO 映射（只读的 0x17xx/0x1Bxx 会抄到可写的
+   0x1600/0x1A00）→ 若开 DC 则写 0x1C32:01=2 并 ecrt_slave_config_dc() →
+   必要时 PREOP 写 0x6060 → 注册 PDO 条目并记下对象偏移 → 创建 0x6081
+   （以及 PDO 没有 0x6060 时的 0x6060/0x6061）邮箱请求 → ecrt_master_activate()
+   → ecrt_domain_data()。从站 AL 以 0x08 为 OP；周期里不按 INIT/PREOP/SAFEOP
+   再分支，未到 OP 只在 status.detail 里说明。
+
+   已配置后的周期循环在 run_master()：按 period_ns 绝对睡眠，醒来后先
+   ecrt_master_application_time()，序号锁读 command，再进入 cyclic_once()
+   收 PDO、处理状态、写设定、发 PDO，最后 publish() 回写 status。周期路径
+   只用 RtCtx、栈、SHM 和 IgH 域镜像，不得 malloc。goal_seq、fault_reset_seq、
+   planner_seq、planner_abort_seq、target_seq、pp_trigger_seq、param_seq
+   以及 planner_enable 下降沿才改目标或规划；其余每拍只采样和写过程数据。
+
+   关闭路径：SIGINT/SIGTERM 或 shutdown_request 使循环退出，先 send_disable()
+   连续数拍写控制字 0x0000，再降回 SCHED_OTHER、ecrt_release_master()、清
+   rt_pid。CSP/CSV/CST 必须开分布时钟，否则不把 0x6060 写成这些模式，也不下发
+   对应设定。0x607A 有两条路径：伺服控制页用恒速 csp_approach()；位置规划页在
+   planner_enable 且本拍有效模式为 CSP 时改走 traj_planner_*()，只有
+   planner_seq 边沿才调用 traj_planner_plan()。CiA 402 状态迁移在 cia402.c：
+   本文件每拍调用 cia402_state_from_statusword() 和 cia402_controlword()。 */
 #include "bus_scan.h"
 #include "cia402.h"
 #include "lc402_ipc.h"
@@ -185,6 +217,9 @@ static void write_pdo(uint8_t *base, int offset, int bit_len, int is_signed, int
     }
 }
 
+/* 周期上下文：IgH 主站/域/从站句柄、PDO 对象偏移、CiA402 状态机、规划器，
+   以及丢帧时锁存的上一拍过程数据。configure() 开头会整段清零再重建；
+   配置完成后的周期循环只改字段，不再分配内存。 */
 typedef struct {
     lc402_shm_t *shm;
     ec_master_t *master;
@@ -386,6 +421,9 @@ static void log_active_mapping(RtCtx *rt, const lc402_config_t *cfg,
     }
 }
 
+/* 按界面刚写入的 config 重建主站。IgH 在 PREOP 写完映射并 activate 后才请求
+   OP；失败时由调用方 release_master()。只在 config.seq 变化时于周期循环外
+   调用，不是每拍路径。调用顺序见文件头。 */
 static int configure(RtCtx *rt, lc402_shm_t *shm, const lc402_config_t *cfg, lc402_status_t *st)
 {
     ec_pdo_entry_info_t rx[LC402_MAX_ENTRIES];
@@ -606,6 +644,8 @@ static void release_master(RtCtx *rt)
     }
 }
 
+/* 退出或重新配置前，连续数拍下发 Disable voltage（0x0000），并把位置设定钉在
+   实际位置、速度/转矩清零，避免晚到的一帧继续带动电机。 */
 static void send_disable(RtCtx *rt)
 {
     struct timespec now;
@@ -1020,9 +1060,44 @@ static void write_aux_objects(RtCtx *rt, const lc402_command_t *cmd, int mode)
     write_pdo(rt->pd, rt->off_vmax, rt->bits_vmax ? rt->bits_vmax : 32, 0, (int32_t)cap);
 }
 
-/* 一拍：先收帧再写设定，最后排队发送。刚进入运行使能时把 0x607A 锁在实际位置，
-   直到新的 target_seq 或 planner_seq。丢帧 200 ms 内沿用上一拍状态字和控制字，
-   超时则断开电压并取消规划。 */
+/* 一拍实时循环。调用顺序必须按下面执行，中途不得 malloc。
+
+   1) ecrt_master_receive()、ecrt_domain_process()，再读域、主站、从站状态。
+   2) 从已映射的 TxPDO 读 0x6041 / 0x6064，用 cia402_state_from_statusword()
+      解码当前 CiA402 状态。状态迁移规则在 cia402.c，这里只消费当前状态字。
+   3) frame_ok 要求工作计数完整、从站在线且 AL==0x08（OP）。丢帧时域镜像会
+      变成 0，不能当成状态字 0x0000。200 ms 内沿用上一拍状态字、实际位置和
+      控制字（bus_ok 仍为真）；满 200 ms 后 bus_ok 变假，控制字改写 0x0000，
+      取消规划并保持位置。
+   4) 消费界面经 SHM 写来的边沿：goal_seq 把 command.goal 记入 fsm.goal
+      （断开电压 / 准备接通 / 伺服接通 / 运行使能 / 快速停止）；
+      fault_reset_seq 调用 cia402_request_fault_reset()（控制字 bit7 先置约
+      10 ms 再清约 10 ms，实现在 cia402.c）；halt 写入 fsm.halt（运行使能时
+      由控制字 bit8 发出）。总线失效会把目标改回断开电压；刚进入故障也改回
+      断开电压。
+   5) 模式：无 DC 时不把请求写成 CSP/CSV/CST。0x6060 在 PDO 里则每拍直接写；
+      否则 service_mode_sdo() 仅在从站已 OP 且状态为「未使能」时用邮箱改，
+      读回 0x6061 一致前 mode_block 把控制字按断开电压挡住。planner_enable
+      只在本拍有效模式已是 CSP 时打开规划器路径；本文件不把 0x6060 强行改成
+      8，CSP 锁定由界面进入规划页时写入 command.mode。
+   6) 刚进入运行使能：0x607A 锁在实际位置，取消规划，并吃掉进入前的
+      target_seq / planner_seq / pp_trigger_seq，等下一次边沿再跟踪。
+   7) 规划器（planner_enable 且 CSP）：planner_seq 边沿且运行使能、bus_ok、
+      未 halt 时调用 traj_planner_plan()，起点是当前指令位置和规划器速度/
+      加速度，因此中途再规划不会跳变。随后每拍 traj_planner_sample()。
+      planner_abort_seq、离开规划页、halt、失能、总线失效或离开
+      OPERATION_ENABLED，则 traj_planner_cancel() 并保持。planner_enable=0
+      时走伺服控制页：CSP 用 csp_approach() 按 0x6081 匀速靠近，或 jog 点动；
+      PP 用 arm_pp()/run_pp() 打控制字 bit4。
+   8) 本拍控制字：bus_ok 为假则 0x0000；帧丢失但未满 200 ms 则沿用
+      held_controlword；否则 cia402_controlword()（一次只发一条转移）。再写
+      0x6040 及本模式设定；未在运行使能时把位置钉在实际位置、速度/转矩清零。
+   9) 若界面 heartbeat 超过 2000 ms 且仍在运行使能，把 fsm.goal 改为快速停止。
+      本拍控制字此时已经算完并写入镜像，0x0002 从下一拍才发出。
+  10) 若开 DC：ecrt_master_sync_reference_clock_to()、
+      ecrt_master_sync_slave_clocks()，然后 ecrt_domain_queue()、
+      ecrt_master_send()。最后填 status。stall_ms>2000 只置 timed_out，供
+      界面显示「状态 2 秒未按控制字切换」，不改控制字、也不取消运动。 */
 static void cyclic_once(RtCtx *rt, lc402_status_t *st, const lc402_command_t *cmd, uint32_t elapsed_ms, uint64_t now_ns)
 {
     ec_domain_state_t domain_state;
@@ -1060,6 +1135,9 @@ static void cyclic_once(RtCtx *rt, lc402_status_t *st, const lc402_command_t *cm
     state = cia402_state_from_statusword(statusword);
     actual = rt->off_ap >= 0 ? read_pdo(rt->pd, rt->off_ap, rt->bits_ap ? rt->bits_ap : 32, 1) : 0;
 
+    /* 主站/从站在线判据：域工作计数完整、从站 online、AL 状态 0x08（OP）。
+       本函数不按 INIT(0x01)/PREOP(0x02)/SAFEOP(0x04) 再分支；未到 OP 只在
+       后面的 status.detail 里提示。 */
     frame_ok = domain_state.wc_state == EC_WC_COMPLETE && slave_state.al_state == 0x08 && slave_state.online;
     /* A missed frame leaves the domain image at zero. Do not treat that as
        statusword 0x0000, or the next good frame carries Disable voltage. */
@@ -1114,6 +1192,9 @@ static void cyclic_once(RtCtx *rt, lc402_status_t *st, const lc402_command_t *cm
         rt->good_state = state;
         rt->have_good = 1;
     }
+    /* 界面按钮经 command 序号锁进来：断开电压/准备接通/伺服接通/运行使能/
+       快速停止写 goal 并加 goal_seq；故障复位加 fault_reset_seq；暂停 Halt
+       写 halt。下面只在序号变化时采纳，每拍重复写不会重新触发。 */
     if (bus_ok && cmd->goal_seq != rt->seen_goal_seq) {
         rt->seen_goal_seq = cmd->goal_seq;
         if (cmd->goal <= CIA402_GOAL_QUICK_STOP) {
@@ -1369,6 +1450,10 @@ static void cyclic_once(RtCtx *rt, lc402_status_t *st, const lc402_command_t *cm
 
     rt->fsm.pp_change_immediately = (mode == LC402_MODE_PP && cmd->pp_change_immediately && rt->fsm.pp_new_setpoint) ? 1 : 0;
 
+    /* 真正的 CiA402 转移在 cia402_controlword()：一次调用只发一条控制字，
+       驱动器走一步后下一拍再用新的 0x6041。故障复位脉冲优先于普通转移。
+       mode_block 时若尚未使能/故障，只是临时把目标改成断开电压，算完控制字
+       后恢复 saved_goal，避免把界面请求丢掉。 */
     saved_goal = rt->fsm.goal;
     if (rt->mode_block
         && state != CIA402_OPERATION_ENABLED
@@ -1411,6 +1496,8 @@ static void cyclic_once(RtCtx *rt, lc402_status_t *st, const lc402_command_t *cm
         }
     }
 
+    /* 把本拍控制字和设定写入域镜像。运行使能且 bus_ok 才下发跟踪值；
+       其它状态若本帧有效，则 0x607A 钉在实际位置，速度/转矩写 0。 */
     write_pdo(rt->pd, rt->off_cw, rt->bits_cw ? rt->bits_cw : 16, 0, controlword);
     if (rt->off_mo >= 0 && mode != 0) {
         write_pdo(rt->pd, rt->off_mo, rt->bits_mo ? rt->bits_mo : 8, 1, mode);
@@ -1447,6 +1534,8 @@ static void cyclic_once(RtCtx *rt, lc402_status_t *st, const lc402_command_t *cm
         }
     }
 
+    /* 界面心跳超时只改 fsm.goal。本拍控制字已经算完并写入镜像，
+       快速停止从下一拍的 cia402_controlword() 才变成 0x0002。 */
     if (cmd->heartbeat_ms != 0) {
         uint32_t now = mono_ms();
         uint32_t age = now - cmd->heartbeat_ms;
@@ -1462,6 +1551,7 @@ static void cyclic_once(RtCtx *rt, lc402_status_t *st, const lc402_command_t *cm
         }
     }
 
+    /* CSP/CSV/CST 依赖分布时钟：先对齐参考时钟和从站时钟，再排队发送过程数据。 */
     if (rt->use_dc) {
         ecrt_master_sync_reference_clock_to(rt->master, now_ns);
         ecrt_master_sync_slave_clocks(rt->master);
@@ -1508,6 +1598,8 @@ static void cyclic_once(RtCtx *rt, lc402_status_t *st, const lc402_command_t *cm
     st->online = slave_state.online ? 1 : 0;
     st->master_active = 1;
     st->pdo_map = rt->pdo_map;
+    /* timed_out 只表示 CiA402 状态 2 秒未走到目标，供界面显示；
+       不改控制字、也不取消规划。周期落后的统计在 run_master()。 */
     st->timed_out = rt->stall_ms > 2000u;
     st->cycle += 1;
     if (st->timed_out) {
@@ -1599,6 +1691,10 @@ static void cyclic_once(RtCtx *rt, lc402_status_t *st, const lc402_command_t *cm
     }
 }
 
+/* 默认入口的主循环。初始化顺序与关闭路径见文件头。未配置时每 20 ms 回写一次
+   status；已配置后按 period_ns 对齐。周期一旦落后，只对齐到最近的未来拍并记
+   日志，本身不下发断开电压；若因此过程数据连续中断满 200 ms，才由
+   cyclic_once() 把控制字写成 0x0000。 */
 static int run_master(void)
 {
     lc402_shm_t *shm;
@@ -1646,6 +1742,9 @@ static int run_master(void)
         uint32_t elapsed_ms;
         uint32_t cfg_seq;
 
+        /* config.seq 变为新的偶数且 magic 匹配时重建主站：先 send_disable、
+           退出 FIFO、释放主站，等从站回到 PREOP，再 configure()；成功后重新
+           打开 SCHED_FIFO。 */
         cfg_seq = __atomic_load_n(&shm->config.seq, __ATOMIC_ACQUIRE);
         if ((cfg_seq & 1u) == 0u && cfg_seq != 0u && cfg_seq != applied) {
             lc402_config_t cfg;
