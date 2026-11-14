@@ -1,8 +1,8 @@
 /* lc402_rt：EtherCAT 周期进程，与 lc402_gui 经 POSIX 共享内存协作。
    界面写 config、command、shutdown_request；本进程写 status、scan、log、
    rt_pid。段名是 LC402_SHM_NAME（/dev/shm/lc402_igh_lc10e），顶层 magic 必须
-   等于 LC402_SHM_MAGIC（0x3443324C，'LC24'）。magic 不匹配时任一方会整段清零
-   后重写，因此带规划器字段的新布局不能与旧界面混用。子结构用 seq 序号锁，
+   等于 LC402_SHM_MAGIC（0x3543324C，'LC25'）。magic 不匹配时任一方会整段清零
+   后重写，因此带规划器与虚拟手轮字段的新布局不能与旧界面混用。子结构用 seq 序号锁，
    不用互斥：本进程读 command 失败则沿用上一拍成功的副本，写 status 走
    lc402_seq_store() / publish()。
 
@@ -10,7 +10,7 @@
    lc402_scan_bus() 用邮箱读身份和 PDO 映射（不读 ESI，结果写入 shm->scan），
    不占用 rt_pid，扫完即退出。默认入口走 run_master()，初始化顺序是：
    install_signals() → open_shm() → claim_rt() 独占主站 → traj_planner_init()
-   → mlockall（需 CAP_IPC_LOCK，失败只告警）→ 等待界面写入 config →
+   → handwheel_init() → mlockall（需 CAP_IPC_LOCK，失败只告警）→ 等待界面写入 config →
    configure() 成功后再 use_fifo() 设 SCHED_FIFO 80（需 CAP_SYS_NICE，失败
    只告警，循环仍继续）。开发板上通常用 setcap cap_sys_nice,cap_ipc_lock+ep
    授权。
@@ -27,21 +27,25 @@
    ecrt_master_application_time()，序号锁读 command，再进入 cyclic_once()
    收 PDO、处理状态、写设定、发 PDO，最后 publish() 回写 status。周期路径
    只用 RtCtx、栈、SHM 和 IgH 域镜像，不得 malloc。goal_seq、fault_reset_seq、
-   planner_seq、planner_abort_seq、target_seq、pp_trigger_seq、param_seq
-   以及 planner_enable 下降沿才改目标或规划；其余每拍只采样和写过程数据。
+   planner_seq、planner_abort_seq、hw_stop_seq、target_seq、pp_trigger_seq、
+   param_seq，以及 planner_enable / hw_enable 下降沿才改目标或规划；其余每拍
+   只采样和写过程数据。
 
    关闭路径：SIGINT/SIGTERM 或 shutdown_request 使循环退出，先 send_disable()
    连续数拍写控制字 0x0000，再降回 SCHED_OTHER、ecrt_release_master()、清
    rt_pid。CSP/CSV/CST 必须开分布时钟，否则不把 0x6060 写成这些模式，也不下发
-   对应设定。0x607A 有两条路径：伺服控制页用恒速 csp_approach()；位置规划页在
-   planner_enable 且本拍有效模式为 CSP 时改走 traj_planner_*()，只有
-   planner_seq 边沿才调用 traj_planner_plan()。CiA 402 状态迁移在 cia402.c：
-   本文件每拍调用 cia402_state_from_statusword() 和 cia402_controlword()。 */
+   对应设定。0x607A 有三条互斥路径：伺服控制页用恒速 csp_approach()；位置规划
+   页在 planner_enable 且本拍有效模式为 CSP（且手轮未使能）时走
+   traj_planner_*()，只有 planner_seq 边沿才调用 traj_planner_plan()；虚拟手轮
+   页在 hw_enable 且 CSP（且规划器未使能）时每拍走 handwheel_step() 连续跟随。
+   CiA 402 状态迁移在 cia402.c：本文件每拍调用 cia402_state_from_statusword()
+   和 cia402_controlword()。 */
 #include "bus_scan.h"
 #include "cia402.h"
 #include "lc402_ipc.h"
 #include "lc402_objects.h"
 #include "pdo_parse.h"
+#include "handwheel.h"
 #include "traj_planner.h"
 
 #include <errno.h>
@@ -312,6 +316,11 @@ typedef struct {
     double traj_vel;
     double traj_acc;
     int planner_was_enable;
+    handwheel_t hw;
+    int64_t hw_origin_gui; /* 使能或停止完成时见到的界面 hw_demand */
+    int64_t hw_origin_cmd; /* 同时刻的指令位置，后续 demand = origin_cmd + (gui - origin_gui) */
+    uint32_t seen_hw_stop_seq;
+    int hw_was_enable;
 } RtCtx;
 
 static int obj_off(RtCtx *rt, uint16_t index, int *bits)
@@ -1060,6 +1069,28 @@ static void write_aux_objects(RtCtx *rt, const lc402_command_t *cmd, int mode)
     write_pdo(rt->pd, rt->off_vmax, rt->bits_vmax ? rt->bits_vmax : 32, 0, (int32_t)cap);
 }
 
+
+/* 把界面累加的 hw_demand 映射成跟随器内部目标：以最近一次使能或停止完成
+   时的指令位置为原点，避免停止后界面尚未改写的旧绝对值把轴再拉走。 */
+static int64_t hw_mapped_demand(const RtCtx *rt, int64_t gui_demand)
+{
+    __int128 v = (__int128)rt->hw_origin_cmd + ((__int128)gui_demand - (__int128)rt->hw_origin_gui);
+    if (v > (int64_t)9223372036854775807LL) {
+        return (int64_t)9223372036854775807LL;
+    }
+    if (v < (-(int64_t)9223372036854775807LL - 1)) {
+        return (-(int64_t)9223372036854775807LL - 1);
+    }
+    return (int64_t)v;
+}
+
+static void hw_reorigin(RtCtx *rt, int32_t pos, int64_t gui_demand)
+{
+    handwheel_sync(&rt->hw, (double)pos);
+    rt->hw_origin_gui = gui_demand;
+    rt->hw_origin_cmd = pos;
+}
+
 /* 一拍实时循环。调用顺序必须按下面执行，中途不得 malloc。
 
    1) ecrt_master_receive()、ecrt_domain_process()，再读域、主站、从站状态。
@@ -1082,13 +1113,19 @@ static void write_aux_objects(RtCtx *rt, const lc402_command_t *cmd, int mode)
       8，CSP 锁定由界面进入规划页时写入 command.mode。
    6) 刚进入运行使能：0x607A 锁在实际位置，取消规划，并吃掉进入前的
       target_seq / planner_seq / pp_trigger_seq，等下一次边沿再跟踪。
-   7) 规划器（planner_enable 且 CSP）：planner_seq 边沿且运行使能、bus_ok、
-      未 halt 时调用 traj_planner_plan()，起点是当前指令位置和规划器速度/
-      加速度，因此中途再规划不会跳变。随后每拍 traj_planner_sample()。
-      planner_abort_seq、离开规划页、halt、失能、总线失效或离开
-      OPERATION_ENABLED，则 traj_planner_cancel() 并保持。planner_enable=0
-      时走伺服控制页：CSP 用 csp_approach() 按 0x6081 匀速靠近，或 jog 点动；
-      PP 用 arm_pp()/run_pp() 打控制字 bit4。
+   7) 规划器与手轮互斥。规划器（planner_enable 且 CSP 且手轮未使能）：
+      planner_seq 边沿且运行使能、bus_ok、未 halt 时调用 traj_planner_plan()，
+      起点是当前指令位置和规划器速度/加速度，因此中途再规划不会跳变。
+      随后每拍 traj_planner_sample()。planner_abort_seq、离开规划页、halt、
+      失能、总线失效或离开 OPERATION_ENABLED，则 traj_planner_cancel() 并保持。
+      虚拟手轮（hw_enable 且 CSP 且规划器未使能）：hw_enable 上升沿把 demand
+      与 cmd 同步到当前已下发的 0x607A（held_position），vel=0。之后每拍按
+      界面累加的 hw_demand（相对使能时的原点）调用 handwheel_step()。
+      vmax/amax 当场生效。hw_stop_seq 边沿只减速到 0，停稳后放弃滞后并重新
+      标定 demand 原点，避免界面尚未改写的旧 demand 再次把轴拉走。halt、失能、
+      总线失效、离开 OPERATION_ENABLED 或离开手轮页，则立即取消跟随并保持，
+      行为与规划器一致。两者都未使能时走伺服控制页：CSP 用 csp_approach()
+      按 0x6081 匀速靠近，或 jog 点动；PP 用 arm_pp()/run_pp() 打控制字 bit4。
    8) 本拍控制字：bus_ok 为假则 0x0000；帧丢失但未满 200 ms 则沿用
       held_controlword；否则 cia402_controlword()（一次只发一条转移）。再写
       0x6040 及本模式设定；未在运行使能时把位置钉在实际位置、速度/转矩清零。
@@ -1119,6 +1156,7 @@ static void cyclic_once(RtCtx *rt, lc402_status_t *st, const lc402_command_t *cm
     int request_mode = 0;
     int armed_pp = 0;
     int planner_on = 0;
+    int hw_on = 0;
     int32_t jspeed = 0;
     int32_t velocity_out = 0;
     cia402_goal_t saved_goal;
@@ -1274,12 +1312,16 @@ static void cyclic_once(RtCtx *rt, lc402_status_t *st, const lc402_command_t *cm
             rt->seen_target_seq = cmd->target_seq;
             rt->seen_pp_seq = cmd->pp_trigger_seq;
             rt->seen_planner_seq = cmd->planner_seq;
+            rt->seen_hw_stop_seq = cmd->hw_stop_seq;
             rt->pp_phase = 0;
             rt->pp_sent = 0;
             rt->fsm.pp_new_setpoint = 0;
             rt->traj_vel = 0;
             rt->traj_acc = 0;
             traj_planner_cancel(&rt->traj, actual);
+            handwheel_sync(&rt->hw, actual);
+            rt->hw_origin_gui = cmd->hw_demand;
+            rt->hw_origin_cmd = actual;
             lc402_log_write(rt->shm, LC402_LOG_INFO, LC402_LOG_RT,
                             "进入运行使能，目标位置先锁在实际位置 %d。再次确认后才跟踪 0x607A。", actual);
         }
@@ -1295,11 +1337,12 @@ static void cyclic_once(RtCtx *rt, lc402_status_t *st, const lc402_command_t *cm
         rt->stall_ms += elapsed_ms;
     }
 
-    /* 规划器路径仅在规划页活动且当前有效模式为 CSP 时启用。
-       限制字段可随时更新，但只有 planner_seq 变化才调用 plan()；
-       起点是当前指令位置和规划器速度/加速度，因此中途重规划不会跳变。
-       离开该页、halt、失能或总线失效会取消轮廓并保持。 */
-    planner_on = cmd->planner_enable && mode == LC402_MODE_CSP;
+    /* 规划器与手轮互斥：两者同时使能时本拍都不走，避免两条 0x607A 路径抢写。
+       规划器限制可随时更新，但只有 planner_seq 变化才调用 plan()。
+       手轮 vmax/amax 当场生效，每拍按当前 demand 重规划一步。
+       离开对应页、halt、失能或总线失效会取消并保持。 */
+    planner_on = cmd->planner_enable && mode == LC402_MODE_CSP && !cmd->hw_enable;
+    hw_on = cmd->hw_enable && mode == LC402_MODE_CSP && !cmd->planner_enable;
     if (cmd->planner_abort_seq != rt->seen_planner_abort) {
         rt->seen_planner_abort = cmd->planner_abort_seq;
         if (rt->traj.running) {
@@ -1335,6 +1378,37 @@ static void cyclic_once(RtCtx *rt, lc402_status_t *st, const lc402_command_t *cm
         }
         lc402_log_write(rt->shm, LC402_LOG_INFO, LC402_LOG_RT,
                         "位置规划已取消，保持位置 %d。", hold);
+    }
+
+    if (rt->hw_was_enable && !hw_on) {
+        hw_reorigin(rt, rt->held_position, cmd->hw_demand);
+        rt->hold_position = 1;
+        rt->csp_acc = 0;
+        lc402_log_write(rt->shm, LC402_LOG_INFO, LC402_LOG_RT,
+                        "离开虚拟手轮页，0x607A 先保持当前位置。");
+    }
+    if (!rt->hw_was_enable && hw_on) {
+        hw_reorigin(rt, rt->held_position, cmd->hw_demand);
+        rt->hold_position = 0;
+        rt->csp_acc = 0;
+        rt->seen_hw_stop_seq = cmd->hw_stop_seq;
+        lc402_log_write(rt->shm, LC402_LOG_INFO, LC402_LOG_RT,
+                        "进入虚拟手轮，指令位置锁在 %d，等待转动圆盘。", rt->held_position);
+    }
+    rt->hw_was_enable = hw_on;
+    if (hw_on && (state != CIA402_OPERATION_ENABLED || !bus_ok || cmd->halt)) {
+        int32_t hold = (!bus_ok || state != CIA402_OPERATION_ENABLED) ? actual : rt->held_position;
+        int moving = (rt->hw.vel != 0.0 || rt->hw.stopping
+                      || rt->hw.demand != (int64_t)hold);
+        hw_reorigin(rt, hold, cmd->hw_demand);
+        rt->held_position = hold;
+        if (!bus_ok || state != CIA402_OPERATION_ENABLED) {
+            rt->hold_position = 1;
+        }
+        if (moving) {
+            lc402_log_write(rt->shm, LC402_LOG_INFO, LC402_LOG_RT,
+                            "虚拟手轮已取消，保持位置 %d。", hold);
+        }
     }
 
     if (planner_on) {
@@ -1390,6 +1464,48 @@ static void cyclic_once(RtCtx *rt, lc402_status_t *st, const lc402_command_t *cm
         } else if (!rt->traj.running) {
             rt->traj_vel = 0.0;
             rt->traj_acc = 0.0;
+        }
+    } else if (hw_on) {
+        int32_t hw_pos;
+        int was_stopping;
+        double dt;
+
+        if (cmd->target_seq != rt->seen_target_seq) {
+            rt->seen_target_seq = cmd->target_seq;
+        }
+        if (rt->jog_was) {
+            rt->jog_was = 0;
+            rt->csp_acc = 0;
+        }
+        if (cmd->hw_stop_seq != rt->seen_hw_stop_seq) {
+            rt->seen_hw_stop_seq = cmd->hw_stop_seq;
+            if (state == CIA402_OPERATION_ENABLED && bus_ok && use_pos && !cmd->halt) {
+                handwheel_request_stop(&rt->hw);
+                lc402_log_write(rt->shm, LC402_LOG_INFO, LC402_LOG_RT,
+                                "虚拟手轮停止并保持，按最大加速度减速，停稳后放弃剩余滞后。");
+            }
+        }
+        if (state == CIA402_OPERATION_ENABLED && bus_ok && use_pos && !cmd->halt) {
+            rt->hold_position = 0;
+            was_stopping = rt->hw.stopping;
+            if (!was_stopping) {
+                handwheel_set_demand(&rt->hw, hw_mapped_demand(rt, cmd->hw_demand));
+            }
+            dt = (double)rt->period_ns / 1000000000.0;
+            handwheel_step(&rt->hw, (double)cmd->hw_vmax, (double)cmd->hw_amax, dt, &hw_pos);
+            rt->held_position = hw_pos;
+            if (was_stopping && !rt->hw.stopping) {
+                rt->hw_origin_gui = cmd->hw_demand;
+                rt->hw_origin_cmd = hw_pos;
+                lc402_log_write(rt->shm, LC402_LOG_INFO, LC402_LOG_RT,
+                                "虚拟手轮已停止并保持在 %d，已放弃剩余滞后。", hw_pos);
+            }
+        }
+    } else if (cmd->planner_enable && cmd->hw_enable && mode == LC402_MODE_CSP) {
+        /* 界面不应同时打开两页；若指令里两者都为 1，保持当前位置，不要落入点动/匀速靠近。 */
+        if (rt->jog_was) {
+            rt->jog_was = 0;
+            rt->csp_acc = 0;
         }
     } else {
         if (cmd->target_seq != rt->seen_target_seq) {
@@ -1582,6 +1698,22 @@ static void cyclic_once(RtCtx *rt, lc402_status_t *st, const lc402_command_t *cm
         st->planner_remaining = 0;
         st->planner_reason[0] = '\0';
     }
+    if (hw_on) {
+        double v = rt->hw.vel;
+        st->hw_active = 1;
+        st->hw_lag = rt->hw.demand - (int64_t)rt->held_position;
+        if (v >= 2147483647.0) {
+            st->hw_cmd_vel = 2147483647;
+        } else if (v <= -2147483648.0) {
+            st->hw_cmd_vel = -2147483647 - 1;
+        } else {
+            st->hw_cmd_vel = (int32_t)(v >= 0.0 ? v + 0.5 : v - 0.5);
+        }
+    } else {
+        st->hw_active = 0;
+        st->hw_lag = 0;
+        st->hw_cmd_vel = 0;
+    }
     st->actual_torque = rt->off_tq >= 0 ? (int16_t)read_pdo(rt->pd, rt->off_tq, rt->bits_tq ? rt->bits_tq : 16, 1) : 0;
     st->target_torque = use_trq ? cmd->target_torque : 0;
     if (rt->off_md >= 0) {
@@ -1664,6 +1796,14 @@ static void cyclic_once(RtCtx *rt, lc402_status_t *st, const lc402_command_t *cm
                 } else {
                     set_detail(st, "运行使能。位置规划页已锁定 CSP，等待下发终末位置。");
                 }
+            } else if (cmd->hw_enable && cmd->mode == LC402_MODE_CSP) {
+                if (rt->hw.stopping) {
+                    set_detail(st, "运行使能。虚拟手轮正在减速并保持。");
+                } else if (rt->hw.vel != 0.0 || st->hw_lag != 0) {
+                    set_detail(st, "运行使能。虚拟手轮正在按梯形限制跟随，限速时允许滞后。");
+                } else {
+                    set_detail(st, "运行使能。虚拟手轮页已锁定 CSP，转动圆盘才会运动。");
+                }
             } else if (cmd->mode == LC402_MODE_CSP && rt->hold_position) {
                 set_detail(st, "运行使能。CSP 先保持实际位置。确认目标位置后，按 0x6081 插补 0x607A。");
             } else if (cmd->mode == LC402_MODE_CSP) {
@@ -1721,6 +1861,7 @@ static int run_master(void)
     memset(&rt, 0, sizeof rt);
     rt.shm = shm;
     traj_planner_init(&rt.traj);
+    handwheel_init(&rt.hw);
     memset(&status, 0, sizeof status);
     memset(&cmd, 0, sizeof cmd);
     set_detail(&status, "等待界面写入从站和 PDO 配置。");

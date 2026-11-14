@@ -3,6 +3,7 @@
 #include "cia402.h"
 #include "lc402_objects.h"
 #include "traj_planner.h"
+#include "HandwheelDial.h"
 
 #include <QAbstractItemView>
 #include <QCheckBox>
@@ -17,6 +18,7 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
@@ -32,6 +34,7 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -219,6 +222,10 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     m_cmd.planner_vmax = 5000;
     m_cmd.planner_amax = 20000;
     m_cmd.planner_jmax = 200000;
+    m_cmd.hw_vmax = 5000;
+    m_cmd.hw_amax = 20000;
+    m_cmd.hw_gear = 1;
+    m_cmd.hw_pulses_per_rev = 100000;
     m_cmd.positive_torque_limit = 5000;
     m_cmd.negative_torque_limit = 5000;
     m_cmd.pp_change_immediately = 1;
@@ -444,6 +451,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     m_tabs = driveTabs;
     driveTabs->addTab(driveBox, QStringLiteral("伺服控制"));
     m_plannerTabIndex = driveTabs->addTab(buildPlannerPage(driveTabs), QStringLiteral("位置规划"));
+    m_hwTabIndex = driveTabs->addTab(buildHandwheelPage(driveTabs), QStringLiteral("虚拟手轮"));
     connect(driveTabs, &QTabWidget::currentChanged, this, &MainWindow::plannerTabChanged);
     top->addWidget(configBox, 4);
     top->addWidget(driveTabs, 5);
@@ -463,7 +471,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     tabs->setDocumentMode(true);
     tabs->tabBar()->setExpanding(true);
     tabs->setStyleSheet(QStringLiteral(
-        "QTabBar::tab { min-height: 52px; min-width: 96px; padding: 8px 12px; font-size: 16px; font-weight: bold; }"
+        "QTabBar::tab { min-height: 52px; min-width: 72px; padding: 8px 8px; font-size: 15px; font-weight: bold; }"
         "QTabWidget::pane { border: 0px; }"));
 
     auto *busScroll = new QScrollArea(tabs);
@@ -514,7 +522,16 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     m_tabs = tabs;
     tabs->addTab(busScroll, QStringLiteral("总线 / PDO"));
     tabs->addTab(drivePage, QStringLiteral("伺服控制"));
+    auto *hwScroll = new QScrollArea(tabs);
+    hwScroll->setWidgetResizable(true);
+    hwScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    hwScroll->setFrameShape(QFrame::NoFrame);
+    hwScroll->setSizeAdjustPolicy(QAbstractScrollArea::AdjustIgnored);
+    hwScroll->setMinimumHeight(80);
+    hwScroll->setWidget(buildHandwheelPage(hwScroll));
+
     m_plannerTabIndex = tabs->addTab(plannerScroll, QStringLiteral("位置规划"));
+    m_hwTabIndex = tabs->addTab(hwScroll, QStringLiteral("虚拟手轮"));
     tabs->addTab(logBox, QStringLiteral("日志"));
     connect(tabs, &QTabWidget::currentChanged, this, &MainWindow::plannerTabChanged);
     root->addWidget(tabs, 1);
@@ -954,13 +971,19 @@ bool MainWindow::adoptCommand()
     if (m_plannerPageActive) {
         m_cmd.mode = LC402_MODE_CSP;
         m_cmd.planner_enable = 1;
+        m_cmd.hw_enable = 0;
+    }
+    if (m_hwPageActive) {
+        m_cmd.mode = LC402_MODE_CSP;
+        m_cmd.hw_enable = 1;
+        m_cmd.planner_enable = 0;
     }
     const int modeIndex = m_mode->findData(m_cmd.mode);
     if (modeIndex >= 0) {
         m_mode->setCurrentIndex(modeIndex);
     }
     if (m_mode) {
-        m_mode->setEnabled(!m_plannerPageActive);
+        m_mode->setEnabled(!m_plannerPageActive && !m_hwPageActive);
     }
     m_targetPos->setValue(m_cmd.target_position);
     m_profileVel->setValue(std::max(0, m_cmd.profile_velocity));
@@ -1872,6 +1895,7 @@ void MainWindow::poll()
         m_detail->setText(QString::fromUtf8(status.detail));
     }
     updatePlannerFeedback(status);
+    updateHandwheelFeedback(status);
     updateMachineButtons();
 }
 
@@ -1977,6 +2001,7 @@ QWidget *MainWindow::buildPlannerPage(QWidget *parent)
 void MainWindow::plannerTabChanged(int index)
 {
     setPlannerPageActive(m_plannerTabIndex >= 0 && index == m_plannerTabIndex);
+    setHandwheelPageActive(m_hwTabIndex >= 0 && index == m_hwTabIndex);
 }
 
 /* 切入该页：禁用模式框、写成 CSP、planner_enable=1 并立刻下发限制。
@@ -1995,8 +2020,11 @@ void MainWindow::setPlannerPageActive(bool active)
     m_plannerPageActive = active;
     m_cmd.planner_enable = active ? 1 : 0;
     m_cmd.jog = 0;
+    if (active) {
+        m_cmd.hw_enable = 0;
+    }
     if (m_mode) {
-        m_mode->setEnabled(!active);
+        m_mode->setEnabled(!active && !m_hwPageActive);
     }
     if (active) {
         writePlannerLimits();
@@ -2121,4 +2149,333 @@ void MainWindow::updatePlannerFeedback(const lc402_status_t &status)
     const QString reason = QString::fromUtf8(status.planner_reason);
     m_plannerReason->setText(reason.isEmpty() ? QStringLiteral("说明：尚未规划。")
                                               : QStringLiteral("说明：%1").arg(reason));
+}
+
+/* 虚拟手轮页：进入即锁定 CSP，当场写入 vmax/amax 并 hw_enable=1，
+   把 demand 同步到当前指令位置；只有转动圆盘才累加 demand。
+   换挡按钮提供 x1 / x10，100 及以上倍率由手动输入（整数，非法则提示且不改）。 */
+QWidget *MainWindow::buildHandwheelPage(QWidget *parent)
+{
+    auto *page = new QWidget(parent);
+    auto *root = new QVBoxLayout(page);
+    root->setContentsMargins(8, 8, 8, 8);
+    root->setSpacing(8);
+
+    m_hwLock = new QLabel(QStringLiteral("本页已锁定为 CSP（模式 8）。限制当场写入；只有转动圆盘才运动。限速时允许指令滞后于手轮，停转后再按同样限制追上。"), page);
+    m_hwLock->setWordWrap(true);
+    m_hwLock->setStyleSheet(QStringLiteral("background:#1b4f8a;color:white;padding:8px;border-radius:6px;font-weight:bold;"));
+    root->addWidget(m_hwLock);
+
+    m_hwDial = new HandwheelDial(page);
+    m_hwDial->setMinimumSize(200, 200);
+    auto *dialRow = new QHBoxLayout();
+    dialRow->addStretch(1);
+    dialRow->addWidget(m_hwDial, 0, Qt::AlignCenter);
+    dialRow->addStretch(1);
+    root->addLayout(dialRow);
+
+    auto *gearRow = new QHBoxLayout();
+    gearRow->setSpacing(6);
+    m_hwGear1 = new QPushButton(QStringLiteral("x1"), page);
+    m_hwGear10 = new QPushButton(QStringLiteral("x10"), page);
+    m_hwGear1->setCheckable(true);
+    m_hwGear10->setCheckable(true);
+    m_hwGear1->setChecked(true);
+    gearRow->addWidget(m_hwGear1);
+    gearRow->addWidget(m_hwGear10);
+    m_hwGearEdit = new QLineEdit(page);
+    m_hwGearEdit->setPlaceholderText(QStringLiteral("手动 ≥100"));
+    m_hwGearEdit->setClearButtonEnabled(true);
+    m_hwGearApply = new QPushButton(QStringLiteral("应用倍率"), page);
+    gearRow->addWidget(m_hwGearEdit, 1);
+    gearRow->addWidget(m_hwGearApply);
+    root->addLayout(gearRow);
+
+    m_hwGearLabel = new QLabel(page);
+    m_hwGearLabel->setWordWrap(true);
+    root->addWidget(m_hwGearLabel);
+    m_hwGearError = new QLabel(page);
+    m_hwGearError->setWordWrap(true);
+    m_hwGearError->setStyleSheet(QStringLiteral("color:#b00020;font-weight:bold;"));
+    m_hwGearError->hide();
+    root->addWidget(m_hwGearError);
+
+    auto *form = new QFormLayout();
+    form->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    m_hwVmax = new QSpinBox(page);
+    m_hwAmax = new QSpinBox(page);
+    m_hwVmax->setRange(0, 2000000000);
+    m_hwVmax->setValue(m_cmd.hw_vmax > 0 ? m_cmd.hw_vmax : 5000);
+    m_hwVmax->setSuffix(QStringLiteral(" 计数/秒"));
+    m_hwAmax->setRange(0, 2000000000);
+    m_hwAmax->setValue(m_cmd.hw_amax > 0 ? m_cmd.hw_amax : 20000);
+    m_hwAmax->setSuffix(QStringLiteral(" 计数/秒²"));
+    m_hwVmax->setToolTip(QStringLiteral("手轮跟随的最大速度。改后立即写入，下一拍生效。"));
+    m_hwAmax->setToolTip(QStringLiteral("手轮跟随的最大加速度。改后立即写入，下一拍生效。"));
+    form->addRow(QStringLiteral("最大速度"), m_hwVmax);
+    form->addRow(QStringLiteral("最大加速度"), m_hwAmax);
+    root->addLayout(form);
+
+    m_hwHint = new QLabel(QStringLiteral("请先在「伺服控制」页进入运行使能。默认一圈 100000 脉冲（x1）；x10 为一圈 100 万脉冲。手动输入只接受不小于 100 的整数。"), page);
+    m_hwHint->setWordWrap(true);
+    root->addWidget(m_hwHint);
+
+    m_hwStop = new QPushButton(QStringLiteral("停止并保持"), page);
+    root->addWidget(m_hwStop);
+
+    m_hwState = new QLabel(QStringLiteral("伺服状态：周期未运行"), page);
+    m_hwDemand = new QLabel(QStringLiteral("手轮目标：—"), page);
+    m_hwCmd = new QLabel(QStringLiteral("指令位置：—"), page);
+    m_hwLag = new QLabel(QStringLiteral("滞后：—"), page);
+    m_hwVel = new QLabel(QStringLiteral("指令速度：—"), page);
+    for (QLabel *lab : {m_hwState, m_hwDemand, m_hwCmd, m_hwLag, m_hwVel}) {
+        lab->setWordWrap(true);
+        root->addWidget(lab);
+    }
+    root->addStretch(1);
+
+#if defined(LC402_TOUCH_UI)
+    makeTouchButton(m_hwGear1, kTouchMinH, 72);
+    makeTouchButton(m_hwGear10, kTouchMinH, 72);
+    makeTouchButton(m_hwGearApply, kTouchMinH, 88);
+    makeTouchButton(m_hwStop, kTouchMinH, 88);
+    makeTouchSpin(m_hwVmax);
+    makeTouchSpin(m_hwAmax);
+    if (m_hwGearEdit) {
+        m_hwGearEdit->setMinimumHeight(48);
+        m_hwGearEdit->setMinimumWidth(0);
+        m_hwGearEdit->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        QFont font = m_hwGearEdit->font();
+        font.setPixelSize(16);
+        m_hwGearEdit->setFont(font);
+    }
+    m_hwLock->setMinimumHeight(56);
+#endif
+
+    refreshHandwheelGearLabels();
+    connect(m_hwDial, &HandwheelDial::turnsMoved, this, &MainWindow::onHandwheelTurns);
+    connect(m_hwGear1, &QPushButton::clicked, this, [this]() { applyHandwheelGear(1, false); });
+    connect(m_hwGear10, &QPushButton::clicked, this, [this]() { applyHandwheelGear(10, false); });
+    connect(m_hwGearApply, &QPushButton::clicked, this, &MainWindow::applyManualHandwheelGear);
+    connect(m_hwGearEdit, &QLineEdit::returnPressed, this, &MainWindow::applyManualHandwheelGear);
+    connect(m_hwStop, &QPushButton::clicked, this, &MainWindow::stopHandwheelMove);
+    connect(m_hwVmax, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int) {
+        if (!m_updating) {
+            writeHandwheelLimits();
+        }
+    });
+    connect(m_hwAmax, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int) {
+        if (!m_updating) {
+            writeHandwheelLimits();
+        }
+    });
+    return page;
+}
+
+void MainWindow::refreshHandwheelGearLabels()
+{
+    if (!m_hwGearLabel) {
+        return;
+    }
+    const qint64 ppr = static_cast<qint64>(m_cmd.hw_pulses_per_rev > 0 ? m_cmd.hw_pulses_per_rev : 100000);
+    const qint64 gear = m_cmd.hw_gear > 0 ? m_cmd.hw_gear : 1;
+    m_hwGearLabel->setText(QStringLiteral("当前倍率：x%1    一圈脉冲：%2（= %3 × %1）")
+                               .arg(gear)
+                               .arg(ppr * gear)
+                               .arg(ppr));
+    if (m_hwGear1) {
+        m_hwGear1->setChecked(gear == 1);
+    }
+    if (m_hwGear10) {
+        m_hwGear10->setChecked(gear == 10);
+    }
+}
+
+void MainWindow::applyHandwheelGear(int gear, bool fromManual)
+{
+    if (gear != 1 && gear != 10 && gear < 100) {
+        return;
+    }
+    m_cmd.hw_gear = gear;
+    if (m_cmd.hw_pulses_per_rev <= 0) {
+        m_cmd.hw_pulses_per_rev = 100000;
+    }
+    if (m_hwGearError) {
+        m_hwGearError->hide();
+        m_hwGearError->clear();
+    }
+    if (fromManual && m_hwGearEdit) {
+        m_hwGearEdit->setText(QString::number(gear));
+    }
+    refreshHandwheelGearLabels();
+    if (m_hwPageActive) {
+        writeHandwheelLimits();
+    }
+    appendLog(QStringLiteral("GUI"), QStringLiteral("虚拟手轮倍率改为 x%1，一圈 %2 脉冲。")
+                                          .arg(gear)
+                                          .arg(static_cast<qint64>(m_cmd.hw_pulses_per_rev) * gear));
+}
+
+void MainWindow::applyManualHandwheelGear()
+{
+    if (!m_hwGearEdit) {
+        return;
+    }
+    bool ok = false;
+    const QString text = m_hwGearEdit->text().trimmed();
+    const int gear = text.toInt(&ok);
+    if (!ok || gear < 100) {
+        if (m_hwGearError) {
+            m_hwGearError->setText(QStringLiteral("手动倍率必须是不小于 100 的整数，当前倍率未改。"));
+            m_hwGearError->show();
+        }
+        appendLog(QStringLiteral("GUI"), QStringLiteral("虚拟手轮手动倍率无效：%1").arg(text.isEmpty() ? QStringLiteral("（空）") : text));
+        refreshHandwheelGearLabels();
+        return;
+    }
+    applyHandwheelGear(gear, true);
+}
+
+void MainWindow::setHandwheelPageActive(bool active)
+{
+    if (m_hwPageActive == active) {
+        m_cmd.hw_enable = active ? 1 : 0;
+        if (active) {
+            writeHandwheelLimits();
+        } else {
+            publishCommand();
+        }
+        return;
+    }
+    m_hwPageActive = active;
+    m_cmd.hw_enable = active ? 1 : 0;
+    m_cmd.jog = 0;
+    m_hwPulseFrac = 0.0;
+    m_hwStopPending = false;
+    if (active) {
+        m_cmd.planner_enable = 0;
+    }
+    if (m_mode) {
+        m_mode->setEnabled(!active && !m_plannerPageActive);
+    }
+    if (m_hwDial) {
+        m_hwDial->resetTracking();
+    }
+    if (active) {
+        syncHandwheelDemandFromStatus();
+        writeHandwheelLimits();
+        appendLog(QStringLiteral("GUI"),
+                  QStringLiteral("进入虚拟手轮页，已锁定 CSP。限制已写入，demand 已同步到当前指令位置。"));
+    } else {
+        publishCommand();
+        appendLog(QStringLiteral("GUI"), QStringLiteral("离开虚拟手轮页，恢复伺服控制页的 CSP / 点动行为。"));
+    }
+}
+
+void MainWindow::syncHandwheelDemandFromStatus()
+{
+    int32_t pos = 0;
+    if (m_shm) {
+        lc402_status_t status{};
+        if (lc402_seq_load(&m_shm->status, &status, sizeof status)) {
+            pos = status.target_position;
+        }
+    }
+    m_cmd.hw_demand = pos;
+    m_hwPulseFrac = 0.0;
+}
+
+void MainWindow::writeHandwheelLimits()
+{
+    if (m_hwVmax) {
+        m_cmd.hw_vmax = m_hwVmax->value();
+    }
+    if (m_hwAmax) {
+        m_cmd.hw_amax = m_hwAmax->value();
+    }
+    if (m_cmd.hw_pulses_per_rev <= 0) {
+        m_cmd.hw_pulses_per_rev = 100000;
+    }
+    if (m_cmd.hw_gear <= 0) {
+        m_cmd.hw_gear = 1;
+    }
+    if (m_hwPageActive) {
+        m_cmd.mode = LC402_MODE_CSP;
+        m_cmd.hw_enable = 1;
+        m_cmd.planner_enable = 0;
+        if (m_mode) {
+            const int idx = m_mode->findData(LC402_MODE_CSP);
+            if (idx >= 0 && m_mode->currentIndex() != idx) {
+                m_updating = true;
+                m_mode->setCurrentIndex(idx);
+                m_updating = false;
+                updateParamVisibility();
+                fillPdoTable();
+                updateHint();
+            }
+        }
+    }
+    publishCommand();
+    refreshDirty();
+}
+
+void MainWindow::onHandwheelTurns(double turns)
+{
+    if (!m_hwPageActive || m_hwStopPending || turns == 0.0) {
+        return;
+    }
+    const double ppr = m_cmd.hw_pulses_per_rev > 0 ? static_cast<double>(m_cmd.hw_pulses_per_rev) : 100000.0;
+    const double gear = m_cmd.hw_gear > 0 ? static_cast<double>(m_cmd.hw_gear) : 1.0;
+    m_hwPulseFrac += turns * ppr * gear;
+    const qint64 delta = static_cast<qint64>(m_hwPulseFrac >= 0.0 ? std::floor(m_hwPulseFrac + 1e-9)
+                                                                  : std::ceil(m_hwPulseFrac - 1e-9));
+    if (delta == 0) {
+        return;
+    }
+    m_hwPulseFrac -= static_cast<double>(delta);
+    m_cmd.hw_demand += delta;
+    publishCommand();
+}
+
+void MainWindow::stopHandwheelMove()
+{
+    m_hwStopPending = true;
+    m_hwPulseFrac = 0.0;
+    m_cmd.jog = 0;
+    m_cmd.hw_stop_seq += 1;
+    publishCommand();
+    appendLog(QStringLiteral("GUI"), QStringLiteral("请求虚拟手轮停止并保持：按最大加速度减速，停稳后放弃剩余滞后。"));
+}
+
+void MainWindow::updateHandwheelFeedback(const lc402_status_t &status)
+{
+    if (!m_hwState) {
+        return;
+    }
+    const auto state = static_cast<cia402_state_t>(status.cia_state);
+    const QString stateText = status.master_active
+        ? QString::fromUtf8(cia402_state_name(state))
+        : QStringLiteral("周期未运行");
+    m_hwState->setText(QStringLiteral("伺服状态：%1    模式显示 %2")
+                           .arg(stateText)
+                           .arg(status.mode_display));
+    /* 显示周期进程内部的 demand（指令 + 滞后）。界面累加的 hw_demand
+       经原点映射后才是跟随目标，停止并保持后不要在这里改写 SHM 绝对值。 */
+    const qint64 demand = status.hw_active
+        ? (static_cast<qint64>(status.target_position) + status.hw_lag)
+        : m_cmd.hw_demand;
+    m_hwDemand->setText(QStringLiteral("手轮目标：%1 计数").arg(demand));
+    m_hwCmd->setText(QStringLiteral("指令位置：%1 计数").arg(status.target_position));
+    if (status.hw_active) {
+        m_hwLag->setText(QStringLiteral("滞后：%1 计数（手轮目标减指令位置）").arg(status.hw_lag));
+        m_hwVel->setText(QStringLiteral("指令速度：%1 计数/秒").arg(status.hw_cmd_vel));
+    } else {
+        m_hwLag->setText(QStringLiteral("滞后：—"));
+        m_hwVel->setText(QStringLiteral("指令速度：—"));
+    }
+    if (m_hwStopPending && status.hw_active && status.hw_cmd_vel == 0 && status.hw_lag == 0) {
+        m_hwStopPending = false;
+        m_hwPulseFrac = 0.0;
+    }
 }

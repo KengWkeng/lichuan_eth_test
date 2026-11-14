@@ -11,14 +11,15 @@
 /* 双进程框架：lc402_gui 写配置和指令，lc402_rt 跑 EtherCAT 周期并回写状态。
    双方映射同一块 POSIX 共享内存，段名为 LC402_SHM_NAME（即 /dev/shm/lc402_igh_lc10e）。
    顶层 magic 必须等于 LC402_SHM_MAGIC，否则任一方会整段清零后重写。
-   加入 CSP 位置规划的指令/状态字段后，magic 从 0x3143324C 改为 0x3443324C，
-   旧界面与新周期进程（或反过来）不能混用，必须两边一起重启。
+   加入 CSP 位置规划的指令/状态字段后，magic 从 0x3143324C 改为 0x3443324C；
+   再加入虚拟手轮字段后改为 0x3543324C（'LC25'）。旧界面与新周期进程
+   （或反过来）不能混用，必须两边一起重启。
 
    子结构 config / command / status / scan 各自用开头的 seq 做序号锁，读多写一，
    不用互斥锁。约定写者：界面写 config、command、shutdown_request；周期进程写
    status、scan、log、rt_pid。日志环是单写者（周期进程及其 --scan 子进程）。 */
 #define LC402_SHM_NAME "/lc402_igh_lc10e"
-#define LC402_SHM_MAGIC 0x3443324Cu /* 'LC24' little-endian: 布局含规划器字段 */
+#define LC402_SHM_MAGIC 0x3543324Cu /* 'LC25' little-endian: 布局含规划器与虚拟手轮字段 */
 #define LC402_MAX_ENTRIES 24
 #define LC402_MAX_SLAVES 32
 #define LC402_MAX_GROUPS 24
@@ -139,6 +140,17 @@ typedef struct {
     int32_t planner_vmax; /* 计数/秒，同时同步到 profile_velocity / 0x6081 */
     int32_t planner_amax; /* 计数/秒² */
     int32_t planner_jmax; /* 计数/秒³ */
+    /* 虚拟手轮合约：进入「虚拟手轮」页时 hw_enable=1、当场写入 vmax/amax
+       并锁定 CSP；只有转动圆盘才把增量累加进 hw_demand（已含一圈脉冲×倍率）。
+       与位置规划互斥。hw_stop_seq 边沿请求停止并保持。离开该页时清掉 enable。 */
+    int32_t hw_vmax; /* 计数/秒，当场生效 */
+    int32_t hw_amax; /* 计数/秒²，当场生效 */
+    int32_t hw_gear; /* 倍率：1、10，或手动输入的 >=100 整数 */
+    int32_t hw_pulses_per_rev; /* 默认 100000，一圈脉冲 = 该值 × 倍率 */
+    uint32_t hw_stop_seq; /* 递增则停止并保持，减速后放弃剩余滞后 */
+    uint8_t hw_enable; /* 1：虚拟手轮页处于活动状态，周期走跟随路径 */
+    uint8_t reserved_hw[7]; /* 使 hw_demand 按 8 字节对齐 */
+    int64_t hw_demand; /* 界面累加写入的绝对目标，已含一圈脉冲 × 倍率 */
 } lc402_command_t;
 
 typedef struct {
@@ -174,6 +186,11 @@ typedef struct {
     int32_t planner_remaining; /* 终末位置减当前指令位置 */
     char planner_reason[80];
     char detail[160];
+    /* 仅在手轮页活动且模式为 CSP 时填充；离开该页后 hw_active 回到 0。 */
+    uint8_t hw_active; /* 手轮跟随路径本拍处于活动状态 */
+    uint8_t reserved_hw_st[7]; /* 使 hw_lag 按 8 字节对齐 */
+    int64_t hw_lag; /* demand - cmd，限速时允许滞后 */
+    int32_t hw_cmd_vel; /* 手轮跟随器本拍指令速度，计数/秒 */
 } lc402_status_t;
 
 typedef struct {

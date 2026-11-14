@@ -12,6 +12,7 @@
 class QCheckBox;
 class QComboBox;
 class QLabel;
+class QLineEdit;
 class QPlainTextEdit;
 class QPushButton;
 class QSpinBox;
@@ -19,6 +20,7 @@ class QTabWidget;
 class QTableWidget;
 class QTimer;
 class QWidget;
+class HandwheelDial;
 
 struct LcMapEntry {
     quint16 index = 0;
@@ -47,7 +49,9 @@ struct LcSlave {
    或 `lc402_rt --scan`。LC402_TOUCH_UI 下为 800×1280 竖屏分页：总线 / 伺服控制 /
    位置规划 / 日志；伺服页按钮吸在页脚，避免被挤出可见区。
    进入「位置规划」即锁定 CSP，限制当场写入；只有「下发并执行」才递增 planner_seq。
-   离开该页清除 planner_enable，周期进程会取消轮廓并改回恒速靠近。 */
+   离开该页清除 planner_enable，周期进程会取消轮廓并改回恒速靠近。
+   「虚拟手轮」页同样锁定 CSP，当场写入 vmax/amax 并 hw_enable=1，把 demand
+   同步到当前指令位置；只有转动圆盘才累加 demand。与位置规划互斥。 */
 class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
@@ -77,6 +81,16 @@ private:
     void startPlannerMove();
     void stopPlannerMove();
     void updatePlannerFeedback(const lc402_status_t &status);
+    QWidget *buildHandwheelPage(QWidget *parent);
+    void setHandwheelPageActive(bool active);
+    void writeHandwheelLimits();
+    void applyHandwheelGear(int gear, bool fromManual);
+    void applyManualHandwheelGear();
+    void onHandwheelTurns(double turns);
+    void stopHandwheelMove();
+    void syncHandwheelDemandFromStatus();
+    void updateHandwheelFeedback(const lc402_status_t &status);
+    void refreshHandwheelGearLabels();
 
     uint32_t monotonicMs() const;
     uint32_t effectiveMap() const;
@@ -193,6 +207,27 @@ private:
     QLabel *m_plannerVel = nullptr;
     QLabel *m_plannerShape = nullptr;
     QLabel *m_plannerReason = nullptr;
+    int m_hwTabIndex = -1;
+    bool m_hwPageActive = false;
+    bool m_hwStopPending = false;
+    double m_hwPulseFrac = 0.0;
+    HandwheelDial *m_hwDial = nullptr;
+    QPushButton *m_hwGear1 = nullptr;
+    QPushButton *m_hwGear10 = nullptr;
+    QLineEdit *m_hwGearEdit = nullptr;
+    QPushButton *m_hwGearApply = nullptr;
+    QLabel *m_hwGearError = nullptr;
+    QLabel *m_hwGearLabel = nullptr;
+    QSpinBox *m_hwVmax = nullptr;
+    QSpinBox *m_hwAmax = nullptr;
+    QPushButton *m_hwStop = nullptr;
+    QLabel *m_hwLock = nullptr;
+    QLabel *m_hwHint = nullptr;
+    QLabel *m_hwState = nullptr;
+    QLabel *m_hwDemand = nullptr;
+    QLabel *m_hwCmd = nullptr;
+    QLabel *m_hwLag = nullptr;
+    QLabel *m_hwVel = nullptr;
 };
 
 #endif
